@@ -1,0 +1,469 @@
+"""Reproducible single-part training and validation, with locked test access.
+
+Only the requested manifest split is parsed. Threshold selection consumes the
+validation split, and test evaluation is a separate explicit CLI action.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import random
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch import nn
+
+from .data import DATA_VERSION, file_sha256, load_instance_sample
+from .decoding import decode_predictions
+from .losses import instance_loss
+from .metrics import aggregate_instance_reports, evaluate_instances, semantic_metrics
+from .model import InstanceRecognizer, load_query_initialization, required_num_queries
+
+
+def read_manifest(path: str | Path) -> dict:
+    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("splits"), dict):
+        raise ValueError("Expected an audited manifest with a splits object")
+    owners, content_owners = {}, {}
+    for split in ("train", "val", "test"):
+        records = manifest["splits"].get(split, [])
+        if not isinstance(records, list):
+            raise ValueError(f"Manifest split {split} must be a record list")
+        for record in records:
+            part_id = record.get("part_id")
+            if not part_id or not record.get("step_path") or not record.get("label_path"):
+                raise ValueError("Manifest records need part_id, step_path and label_path")
+            if part_id in owners:
+                raise ValueError(f"Duplicate part ID across/within splits: {part_id}")
+            owners[part_id] = split
+            fingerprint = record.get("step_sha256")
+            if fingerprint and fingerprint in content_owners:
+                raise ValueError(f"Duplicate STEP contents: {part_id} and {content_owners[fingerprint]}")
+            if fingerprint:
+                content_owners[fingerprint] = part_id
+    return manifest
+
+
+def manifest_digest(path: str | Path) -> str:
+    """Portable digest over immutable split IDs/source hashes, excluding paths."""
+    manifest = read_manifest(path)
+    payload = {"data_version": manifest.get("data_version"), "splits": {
+        split: sorted([
+            {key: record.get(key) for key in ("part_id", "step_sha256", "label_sha256")}
+            for record in manifest["splits"].get(split, [])
+        ], key=lambda record: record["part_id"])
+        for split in ("train", "val", "test")
+    }}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def load_manifest_samples(path: str | Path, split: str, cache_dir: str | Path | None = None,
+                          *, geometry=False) -> list[dict]:
+    """Load exactly one split, verifying saved hashes and face mapping on load."""
+    if split not in {"train", "val", "test"}:
+        raise ValueError("split must be train, val or test")
+    path = Path(path).resolve()
+    manifest = read_manifest(path)
+    records = manifest["splits"].get(split, [])
+    path_base = Path(manifest.get("path_base", "."))
+    if not path_base.is_absolute():
+        path_base = path.parent / path_base
+    samples = []
+    for record in records:
+        paths = []
+        for key, hash_key in (("step_path", "step_sha256"), ("label_path", "label_sha256")):
+            source_path = Path(record[key])
+            if not source_path.is_absolute():
+                source_path = path_base / source_path
+            if record.get(hash_key) and file_sha256(source_path) != record[hash_key]:
+                raise ValueError(f"Source changed after audit: {record['part_id']} {key}")
+            paths.append(source_path)
+        sample = load_instance_sample(paths[0], paths[1], cache_dir)
+        if geometry:
+            from .unified_data import add_geometry_evidence
+            add_geometry_evidence(sample, cache_dir)
+        sample["manifest_part_id"] = record["part_id"]
+        sample["manifest_split"] = split
+        samples.append(sample)
+    return samples
+
+
+def nested_training_subset(samples: list[dict], fraction: float, seed: int = 42) -> list[dict]:
+    """A seeded hash ordering gives nested 1%/10%/100% supervised subsets."""
+    if not 0 < fraction <= 1:
+        raise ValueError("label_fraction must lie in (0,1]")
+    ordered = sorted(samples, key=lambda sample: hashlib.sha256(
+        f"{seed}:{sample.get('manifest_part_id', sample.get('part_name', ''))}".encode()
+    ).hexdigest())
+    return ordered[:max(1, math.ceil(len(ordered) * fraction))] if ordered else []
+
+
+def seed_everything(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+
+
+def sample_to_device(sample: dict, device):
+    return (
+        {key: value.to(device) for key, value in sample["prep_inputs"].items()},
+        {key: value.to(device) for key, value in sample["aag_inputs"].items()},
+        sample["dfs_perm"].to(device), sample["dfs_inv_perm"].to(device),
+    )
+
+
+def forward_sample(model, sample, device):
+    return model(*sample_to_device(sample, device))
+
+
+def _cpu_predictions(output):
+    return {key: value.detach().cpu() for key, value in output.items()
+            if key in {"semantic_logits", "physical_pairs", "boundary_logits", "query_class_logits", "mask_logits",
+                       "hole_subtype_logits"}}
+
+
+@torch.no_grad()
+def collect_predictions(model, samples, device):
+    model.eval()
+    return [_cpu_predictions(forward_sample(model, sample, device)) for sample in samples]
+
+
+def evaluate_cached_predictions(predictions, samples, variant, thresholds, *, diagnostics=False, summary_only=False,
+                                report_holes=False, trained_subtypes=()):
+    if len(predictions) != len(samples) or not samples:
+        raise ValueError("Evaluation requires equal, nonempty predictions and samples")
+    reports, semantic_pred, semantic_gt, per_part = [], [], [], []
+    diagnostic_reports = {key: [] for key in ("gt_foreground_gt_boundary", "pred_foreground_gt_boundary",
+                                              "gt_foreground_pred_boundary", "full_boundary_prediction")}
+    by_class = {category: [] for category in range(24)}
+    thresholds = dict(thresholds)
+    subtype_threshold = thresholds.pop("subtype_threshold", .5)
+    for output, sample in zip(predictions, samples):
+        predicted = decode_predictions(output, variant, **thresholds)
+        truth = sample["gt_instances"]
+        labels = np.asarray(sample["gt_face_labels"])
+        report = evaluate_instances(predicted, truth, len(labels), include_per_class=not summary_only)
+        reports.append(report)
+        if summary_only:
+            continue
+        semantic_pred.extend(output["semantic_logits"].argmax(-1).tolist())
+        semantic_gt.extend(labels.tolist())
+        per_part.append({"part_id": sample.get("manifest_part_id", sample.get("part_name")),
+                         "metrics": report, "predictions": predicted, "ground_truth": truth})
+        for category, category_report in report["per_class"].items():
+            by_class[int(category)].append(category_report)
+        if diagnostics:
+            pairs = output["physical_pairs"]
+            relation = torch.as_tensor(sample["gt_inst_matrix"])
+            cuts = 1 - relation[pairs[0], pairs[1]]
+            gt_boundary = cuts.float() * 40 - 20
+            gt_semantic = torch.full_like(output["semantic_logits"], -20)
+            gt_semantic[torch.arange(len(labels)), torch.as_tensor(labels)] = 20
+            pred_boundary = output.get("boundary_logits")
+            if pred_boundary is None:
+                pred_labels = output["semantic_logits"].argmax(-1)
+                pred_boundary = (pred_labels[pairs[0]] != pred_labels[pairs[1]]).float() * 40 - 20
+            combinations = {
+                "gt_foreground_gt_boundary": (gt_semantic, gt_boundary),
+                "pred_foreground_gt_boundary": (output["semantic_logits"], gt_boundary),
+                "gt_foreground_pred_boundary": (gt_semantic, pred_boundary),
+                "full_boundary_prediction": (output["semantic_logits"], pred_boundary),
+            }
+            for name, (semantic, boundary) in combinations.items():
+                diagnostic_output = {**output, "semantic_logits": semantic, "boundary_logits": boundary}
+                diagnostic_instances = decode_predictions(diagnostic_output, "boundary", **thresholds)
+                diagnostic_reports[name].append(evaluate_instances(
+                    diagnostic_instances, truth, len(labels), include_per_class=False))
+    if summary_only:
+        return {"instances": aggregate_instance_reports(reports)}
+    result = {"instances": aggregate_instance_reports(reports),
+              "semantic": semantic_metrics(np.asarray(semantic_pred), np.asarray(semantic_gt)),
+              "per_part": per_part}
+    result["per_class"] = []
+    for category, class_reports in by_class.items():
+        result["per_class"].append({"class_id": category,
+            "num_truth": sum(report["num_truth"] for report in class_reports),
+            "num_predicted": sum(report["num_predicted"] for report in class_reports),
+            **aggregate_instance_reports(class_reports)})
+    if diagnostics:
+        result["boundary_oracle_diagnostics"] = {
+            name: aggregate_instance_reports(values) for name, values in diagnostic_reports.items()
+        }
+        result["boundary_oracle_note"] = "Physical-connectivity diagnostic, not a general IoU upper bound"
+        result["boundary_prediction_source"] = "semantic_class_equality" if variant == "semantic" else "learned_boundary_head"
+    if report_holes or variant == "unified":
+        from .unified_metrics import hole_metrics
+        result["holes"] = hole_metrics(predictions, samples, per_part, trained_subtypes, subtype_threshold)
+    return result
+
+
+def select_validation_thresholds(predictions, samples, variant, *, hole_ablation=False):
+    """Select operating thresholds using validation PQ, then exact-instance F1."""
+    candidates = [{"score_threshold": 0.5, "mask_threshold": 0.5, "join_threshold": 0.5}] if variant == "semantic" else (
+        [{"score_threshold": score, "mask_threshold": mask, "join_threshold": 0.5}
+         for score in (0.1, 0.25, 0.5, 0.75)
+         for mask in ((0.4, 0.5, 0.6) if variant == "unified" or hole_ablation else (0.5,))]
+        if variant in {"query", "unified"} else
+        [{"score_threshold": 0.5, "mask_threshold": 0.5, "join_threshold": join}
+         for join in (0.3, 0.5, 0.7)]
+    )
+    best_key, best_thresholds, best_report = None, None, None
+    for thresholds in candidates:
+        report = evaluate_cached_predictions(predictions, samples, variant, thresholds, summary_only=True)
+        metrics = report["instances"]
+        distance = sum(abs(thresholds[k] - .5) for k in ("score_threshold", "join_threshold", "mask_threshold"))
+        key = (metrics["pq"], metrics["f1_exact"], metrics["f1_75"], -distance)
+        if best_key is None or key > best_key:
+            best_key, best_thresholds, best_report = key, thresholds, report
+    return best_thresholds, best_report
+
+
+def select_subtype_threshold(predictions, samples, variant, thresholds, trained_subtypes):
+    best, selected = None, .5
+    for candidate in (.15, .3, .5, .7):
+        report = evaluate_cached_predictions(predictions, samples, variant,
+            {**thresholds, "subtype_threshold": candidate}, trained_subtypes=trained_subtypes)
+        metric = report["holes"]["subtypes"]
+        if metric["macro_f1"] is None:
+            continue
+        key = (metric["macro_f1"], -abs(candidate - .5))
+        if best is None or key > best:
+            best, selected = key, candidate
+    return selected, best[0] if best else 0.
+
+
+def train_epoch(model, samples, optimizer, device, *, seed, accumulation_steps=4, boundary_weight=1.0,
+                freeze_backbone=False):
+    if accumulation_steps < 1 or not samples:
+        raise ValueError("Training requires samples and positive accumulation_steps")
+    model.train()
+    if freeze_backbone:
+        model.backbone.eval()
+    ordered = list(samples)
+    random.Random(seed).shuffle(ordered)
+    totals = {}
+    for start in range(0, len(ordered), accumulation_steps):
+        chunk = ordered[start:start + accumulation_steps]
+        optimizer.zero_grad(set_to_none=True)
+        for sample in chunk:
+            outputs = forward_sample(model, sample, device)
+            semantic_only = model.variant == "semantic"
+            loss = instance_loss(outputs, sample["gt_face_labels"],
+                                 None if semantic_only else sample["gt_instances"],
+                                 None if semantic_only else sample["gt_inst_matrix"], boundary_weight=boundary_weight)
+            if not torch.isfinite(loss["total"]):
+                raise ValueError(f"Non-finite loss for {sample.get('part_name')}")
+            (loss["total"] / len(chunk)).backward()
+            for key, value in loss.items():
+                totals[key] = totals.get(key, 0.0) + float(value.detach())
+        nn.utils.clip_grad_norm_([parameter for parameter in model.parameters() if parameter.requires_grad], 1.0)
+        optimizer.step()
+    return {key: value / len(samples) for key, value in totals.items()}
+
+
+def save_json(path, value):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def train_from_manifest(args):
+    """Execute a clean, reproducible training run. Never loads the test split."""
+    if args.epochs < 1:
+        raise ValueError("epochs must be positive")
+    seed_everything(args.seed)
+    device = torch.device(args.device)
+    output_dir = Path(args.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    unified = args.variant == "unified"
+    report_holes = unified or getattr(args, "hole_metrics", False)
+    train_all = load_manifest_samples(args.manifest, "train", args.cache_dir, geometry=unified)
+    validation = load_manifest_samples(args.manifest, "val", args.cache_dir, geometry=unified)
+    if not train_all or not validation:
+        raise ValueError("Training requires nonempty train and val splits; no test fallback is permitted")
+    training = nested_training_subset(train_all, args.label_fraction, args.seed)
+    train_all_hashes = {file_sha256(sample["step_path"]) for sample in train_all}
+    validation_hashes = {file_sha256(sample["step_path"]) for sample in validation}
+    if train_all_hashes & validation_hashes:
+        raise ValueError("Training/validation STEP contents overlap")
+    counts = [len(sample["gt_instances"]) for sample in train_all + validation]
+    num_queries = required_num_queries(counts, args.num_queries)
+    backbone_kwargs = {"separate_relations": args.separate_relations,
+                       "use_absolute_position": not args.no_absolute_position}
+    decoder_layers = 3
+    if getattr(args, "compact", False):
+        backbone_kwargs.update(token_dim=64, gat_layers=1, tf_layers=1)
+        decoder_layers = 1
+    query_path = getattr(args, "initialize_query", None)
+    initialization = {"kind": "random_clean_initialization"}
+    if query_path:
+        query = torch.load(query_path, map_location="cpu", weights_only=False)
+        source = query.get("provenance", {})
+        source_hashes = set(source.get("train_step_hashes", [])) | set(source.get("val_step_hashes", []))
+        training_lineage = set(source.get("initialization", {}).get("provenance", {}).get("train_step_hashes", []))
+        source_hashes.update(training_lineage)
+        if not source.get("train_step_hashes") or not source.get("val_step_hashes") or not source_hashes.issubset(train_all_hashes | validation_hashes):
+            raise ValueError("Query initialization requires traceable train/validation sources in this split")
+        if not (set(source["train_step_hashes"]) | training_lineage).issubset(train_all_hashes):
+            raise ValueError("Query weights may only be fitted using this training partition")
+        config = query.get("model_config", {})
+        backbone_kwargs = config.get("backbone_kwargs", {})
+        decoder_layers = config.get("decoder_layers", 3)
+        if config.get("num_queries", 64) < max(counts):
+            raise ValueError("Query checkpoint capacity is below current training/validation requirements")
+        num_queries = config.get("num_queries", 64)
+    model = InstanceRecognizer(
+        variant=args.variant, num_queries=num_queries, backbone_kwargs=backbone_kwargs, decoder_layers=decoder_layers,
+        hole_subtypes=not getattr(args, "no_hole_subtypes", False),
+    ).to(device)
+    if query_path:
+        initialization = {"kind": "explicit_query_checkpoint", "sha256": file_sha256(query_path),
+                          "provenance": source, **load_query_initialization(model, query)}
+    if args.pretrained_backbone:
+        pretrained = torch.load(args.pretrained_backbone, map_location="cpu", weights_only=False)
+        if "backbone_state_dict" not in pretrained:
+            raise ValueError("Expected explicit backbone_state_dict; legacy untraceable checkpoints are not accepted")
+        provenance = pretrained.get("provenance", {})
+        if provenance.get("source_split") != "train":
+            raise ValueError("Pretrained backbone must record provenance.source_split='train'")
+        pretrained_hashes = set(provenance.get("train_step_hashes", []))
+        if not pretrained_hashes or not pretrained_hashes.issubset(train_all_hashes):
+            raise ValueError("Pretraining sources must be recorded and belong to this manifest's training partition")
+        model.backbone.load_state_dict(pretrained["backbone_state_dict"], strict=True)
+        initialization = {"kind": "explicit_pretrained_backbone", "sha256": file_sha256(args.pretrained_backbone),
+                          "provenance": provenance}
+    if args.freeze_backbone:
+        for parameter in model.backbone.parameters():
+            parameter.requires_grad_(False)
+    backbone_parameters, head_parameters = [], []
+    for name, parameter in model.named_parameters():
+        if parameter.requires_grad:
+            (backbone_parameters if name.startswith("backbone.") else head_parameters).append(parameter)
+    optimizer = torch.optim.AdamW([
+        {"params": backbone_parameters, "lr": args.backbone_lr},
+        {"params": head_parameters, "lr": args.lr},
+    ], weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    provenance = {
+        "source_manifest_digest": manifest_digest(args.manifest),
+        "manifest_sha256": file_sha256(args.manifest), "data_version": DATA_VERSION,
+        "source": read_manifest(args.manifest).get("source", "unspecified"),
+        "seed": args.seed, "label_fraction": args.label_fraction, "initialization": initialization,
+        "train_part_ids": [sample.get("manifest_part_id") for sample in training],
+        "train_fingerprints": [sample["fingerprint"] for sample in training],
+        "val_fingerprints": [sample["fingerprint"] for sample in validation],
+        "train_step_hashes": sorted({file_sha256(sample["step_path"]) for sample in training}),
+        "val_step_hashes": sorted(validation_hashes),
+        "test_accessed": False, "freeze_backbone": args.freeze_backbone,
+        "torch_version": torch.__version__, "device": str(device),
+    }
+    extra_checkpoint_fields = {}
+    trained_subtypes = ()
+    if unified:
+        from src.holes.evidence import HOLE_EVIDENCE_VERSION
+        supervised = [instance for sample in training for instance in sample["gt_instances"]
+                      if model.hole_subtypes and "hole_subtype_id" in instance]
+        trained_subtypes = sorted({item["hole_subtype_id"] for item in supervised})
+        extra_checkpoint_fields.update(hole_evidence_version=HOLE_EVIDENCE_VERSION,
+            hole_subtype_supervision=dict(trained_class_ids=trained_subtypes,
+                matched_training_instances=len(supervised),
+                source_counts=dict(Counter(item["hole_subtype_source"] for item in supervised))))
+    if report_holes:
+        extra_checkpoint_fields["report_holes"] = True
+    save_json(output_dir / "run_config.json", {**vars(args), "provenance": provenance,
+               "num_queries": num_queries, "num_train": len(training), "num_val": len(validation)})
+    best_key, history = None, []
+    for epoch in range(1, args.epochs + 1):
+        losses = train_epoch(model, training, optimizer, device, seed=args.seed + epoch,
+                             accumulation_steps=args.accumulation_steps, boundary_weight=args.boundary_weight,
+                             freeze_backbone=args.freeze_backbone)
+        predictions = collect_predictions(model, validation, device)
+        thresholds, validation_report = select_validation_thresholds(
+            predictions, validation, args.variant, hole_ablation=report_holes)
+        metrics = validation_report["instances"]
+        key = (metrics["pq"], metrics["f1_exact"], metrics["f1_75"])
+        if trained_subtypes:
+            threshold, subtype_f1 = select_subtype_threshold(predictions, validation, args.variant,
+                                                              thresholds, trained_subtypes)
+            thresholds["subtype_threshold"] = threshold
+            key += (subtype_f1,)
+        record = {"epoch": epoch, "losses": losses, "val": metrics, "thresholds": thresholds,
+                  "learning_rates": [group["lr"] for group in optimizer.param_groups]}
+        history.append(record)
+        print(json.dumps(record, ensure_ascii=False), flush=True)
+        if best_key is None or key > best_key:
+            best_key = key
+            torch.save({"model_state_dict": model.state_dict(), "model_config": model.config,
+                        "thresholds": thresholds, "provenance": provenance, "epoch": epoch,
+                        "best_val_pq": metrics["pq"], "best_val_metrics": metrics,
+                        "boundary_weight": args.boundary_weight, **extra_checkpoint_fields}, output_dir / "best.pt")
+            save_json(output_dir / "best_val_report.json", validation_report)
+        scheduler.step()
+        save_json(output_dir / "history.json", history)
+    checkpoint = torch.load(output_dir / "best.pt", map_location=device, weights_only=False)
+    model.load_state_dict(checkpoint["model_state_dict"])
+    final = evaluate_cached_predictions(collect_predictions(model, validation, device), validation,
+        args.variant, checkpoint["thresholds"], diagnostics=True,
+        report_holes=report_holes, trained_subtypes=trained_subtypes)
+    final.update({"split": "val", "provenance": provenance, "checkpoint_epoch": checkpoint["epoch"]})
+    save_json(output_dir / "best_val_report.json", final)
+    return {"checkpoint": str((output_dir / "best.pt").resolve()), "best_val": final["instances"],
+            "num_train": len(training), "num_val": len(validation), "test_accessed": False}
+
+
+def evaluate_test_from_manifest(args):
+    if not args.checkpoint:
+        raise ValueError("--evaluate-test requires --checkpoint")
+    device = torch.device(args.device)
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    if "model_config" not in checkpoint or "thresholds" not in checkpoint:
+        raise ValueError("Test evaluation requires a frozen instance checkpoint with model_config and thresholds")
+    trained_digest = checkpoint.get("provenance", {}).get("source_manifest_digest")
+    actual_digest = manifest_digest(args.manifest)
+    if trained_digest != actual_digest and not args.external_evaluation:
+        raise ValueError("Manifest differs from training; use --external-evaluation only for a separately declared domain")
+    model = InstanceRecognizer(**checkpoint["model_config"]).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    if model.variant == "unified" and model.use_geometry:
+        from src.holes.evidence import HOLE_EVIDENCE_VERSION
+        if checkpoint.get("hole_evidence_version") != HOLE_EVIDENCE_VERSION:
+            raise ValueError("Checkpoint hole evidence schema does not match the extractor")
+        samples = load_manifest_samples(args.manifest, "test", args.cache_dir, geometry=True)
+    else:
+        samples = load_manifest_samples(args.manifest, "test", args.cache_dir)
+    if not samples:
+        raise ValueError("Locked test split is empty")
+    provenance = checkpoint.get("provenance", {})
+    known_hashes = set(provenance.get("train_step_hashes", [])) | set(provenance.get("val_step_hashes", []))
+    pretrained = provenance.get("initialization", {}).get("provenance", {})
+    known_hashes.update(pretrained.get("train_step_hashes", []))
+    known_hashes.update(pretrained.get("val_step_hashes", []))
+    if not provenance.get("train_step_hashes") or not provenance.get("val_step_hashes"):
+        raise ValueError("Test evaluation requires traceable training and validation STEP hashes")
+    if known_hashes.intersection(file_sha256(sample["step_path"]) for sample in samples):
+        raise ValueError("Test STEP contents overlap training, validation or pretraining, including external evaluation")
+    if model.variant in {"query", "unified"} and any(len(sample["gt_instances"]) > model.num_queries for sample in samples):
+        raise ValueError("Test instance count exceeds frozen query capacity; report this limitation without truncating truth")
+    supervision = checkpoint.get("hole_subtype_supervision", {})
+    trained_subtypes = (supervision.get("trained_class_ids", []) if model.variant == "unified" and model.hole_subtypes
+                        and supervision.get("matched_training_instances", 0) > 0 else ())
+    report = evaluate_cached_predictions(collect_predictions(model, samples, device), samples,
+        model.variant, checkpoint["thresholds"], diagnostics=True,
+        report_holes=checkpoint.get("report_holes", False) or getattr(args, "hole_metrics", False),
+        trained_subtypes=trained_subtypes)
+    report.update({"split": "test", "external_evaluation": args.external_evaluation,
+        "checkpoint_sha256": file_sha256(args.checkpoint), "source_manifest_digest": actual_digest,
+        "thresholds": checkpoint["thresholds"], "threshold_source": "frozen_validation_selection",
+        "training_provenance": checkpoint.get("provenance")})
+    output = Path(args.output_dir) / "test_report.json"
+    save_json(output, report)
+    return {"report": str(output.resolve()), "test_metrics": report["instances"],
+            "thresholds_frozen": True}

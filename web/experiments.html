@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B-Rep 训练实验</title><link rel="stylesheet" href="/static/style.css">
+<style>main{max-width:1160px;margin:24px auto;padding:0 18px} .report-scroll{overflow:auto} table{font-size:13px} th,td{padding:10px 7px;white-space:nowrap} .panel h2{margin-top:0;font-size:16px} a{color:var(--accent)}</style></head>
+<body><header class="topbar"><h1>训练实验</h1><a href="/">返回加工特征工作台</a></header><main>
+<section class="panel"><h2>实例识别</h2><p>回归夹具验证训练、解码与指标流程。正式泛化结论使用冻结后的独立测试集。</p>
+<div class="report-scroll"><table><thead><tr><th>模型</th><th>划分</th><th>零件数</th><th>PQ</th><th>F1 @ 0.50</th><th>F1 @ 0.75</th><th>精确面集合 F1</th><th>数据来源</th></tr></thead>
+<tbody><tr><th scope="row">旧语义权重参考</th><td>val</td><td>4</td><td>0.7500</td><td>0.8750</td><td>0.7500</td><td>0.7500</td><td>legacy_semantic_connected_components_engineering_reference</td></tr>
+<tr><th scope="row">同划分语义连通分量</th><td>val</td><td>4</td><td>0.2800</td><td>0.4400</td><td>0.2800</td><td>0.2800</td><td>local_regression_fixture_smoke_only</td></tr>
+<tr><th scope="row">物理边界模型</th><td>val</td><td>4</td><td>0.4583</td><td>0.5000</td><td>0.4583</td><td>0.4583</td><td>local_regression_fixture_smoke_only</td></tr>
+<tr><th scope="row">实例查询模型</th><td>val</td><td>4</td><td>0.1616</td><td>0.2424</td><td>0.1212</td><td>0.1212</td><td>local_regression_fixture_smoke_only</td></tr></tbody></table></div></section>
+<section class="panel"><h2>掩码预训练</h2><p>重建损失用于检查训练过程。预训练对识别的收益由下游实例测试衡量。</p>
+<div class="report-scroll"><table><thead><tr><th>策略</th><th>训练零件</th><th>掩码比例</th><th>轮次</th><th>首轮损失</th><th>末轮损失</th></tr></thead>
+<tbody><tr><th scope="row">随机掩码</th><td>12</td><td>70%</td><td>1</td><td>0.3186</td><td>0.3186</td></tr>
+<tr><th scope="row">特征感知掩码</th><td>12</td><td>70%</td><td>1</td><td>0.3255</td><td>0.3255</td></tr></tbody></table></div></section>
+</main></body></html>

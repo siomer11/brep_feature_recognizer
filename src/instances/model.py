@@ -1,0 +1,235 @@
+"""Semantic-checkpoint-compatible boundary and query-mask recognizers.
+
+The instance models operate on the original face order. A physical edge may also
+carry a coaxial flag; it remains a physical edge for boundary supervision.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+from torch import nn
+
+
+STOCK_ID = 24
+UNKNOWN_HOLE_SUBTYPE_ID = 12
+
+
+def physical_pairs_and_attributes(aag_inputs: dict[str, torch.Tensor]):
+    """Return unique undirected physical pairs and mean bidirectional attributes."""
+    edges, attrs = aag_inputs["edge_index"], aag_inputs["edge_attr"]
+    valid = (attrs[:, 0] > 0.5) & (edges[0] != edges[1])
+    edges, attrs = edges[:, valid], attrs[valid]
+    if edges.shape[1] == 0:
+        return edges.new_empty((2, 0)), attrs.new_empty((0, attrs.shape[-1]))
+    canonical = torch.stack((edges.min(dim=0).values, edges.max(dim=0).values), dim=1)
+    unique, inverse = torch.unique(canonical, dim=0, sorted=True, return_inverse=True)
+    averaged = attrs.new_zeros((len(unique), attrs.shape[-1]))
+    averaged.index_add_(0, inverse, attrs)
+    counts = torch.bincount(inverse, minlength=len(unique)).to(attrs.dtype)
+    return unique.T.contiguous(), averaged / counts.unsqueeze(1)
+
+
+class TransferRecognizer(nn.Module):
+    """Existing five-stream semantic recognizer, preserving state-dict names."""
+
+    def __init__(self, backbone: nn.Module, num_classes: int = 25, dropout: float = 0.2):
+        super().__init__()
+        self.backbone = backbone
+        dim = getattr(backbone, "token_dim", 256)
+        self.cls_head = nn.Sequential(
+            nn.Linear(2 * dim + 32 + 36 + 64, 256),
+            nn.LayerNorm(256),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(256, 128),
+            nn.LayerNorm(128),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(128, num_classes),
+        )
+
+    def forward_features(self, prep_inputs, aag_inputs, dfs_perm=None, dfs_inv_perm=None, *, face_tokens=None):
+        backbone_inputs = {} if face_tokens is None else {"override_face_tokens": face_tokens}
+        features = self.backbone(prep_inputs, aag_inputs, dfs_perm, dfs_inv_perm, **backbone_inputs)
+        fused = torch.cat(
+            [features["gat_tokens"], features["face_context"], prep_inputs["geo"],
+             prep_inputs["loop_lrf"], prep_inputs["probe"]], dim=-1,
+        )
+        return {**features, "semantic_logits": self.cls_head(fused)}
+
+    def forward(self, prep_inputs, aag_inputs, dfs_perm=None, dfs_inv_perm=None):
+        return self.forward_features(prep_inputs, aag_inputs, dfs_perm, dfs_inv_perm)["semantic_logits"]
+
+
+class GeometryFusion(nn.Module):
+    """Fuse measured face attributes and sparse relation evidence before the GAT."""
+
+    def __init__(self, dim: int, face_dim: int, edge_dim: int):
+        super().__init__()
+        if any(size < 2 or size % 2 for size in (face_dim, edge_dim)):
+            raise ValueError("Geometry dimensions must contain equal value and validity channels")
+        self.face_dim = face_dim
+        self.edge_dim = edge_dim
+        self.face_encoder = nn.Sequential(nn.Linear(face_dim, dim), nn.GELU())
+        self.edge_encoder = nn.Sequential(nn.Linear(edge_dim, dim), nn.GELU())
+        self.residual = nn.Linear(2 * dim, dim, bias=False)
+        # A copied query checkpoint initially sees exactly its original tokens.
+        nn.init.zeros_(self.residual.weight)
+
+    @staticmethod
+    def _masked_evidence(evidence, shape, name, tokens):
+        if evidence is None or tuple(evidence.shape) != shape:
+            raise ValueError(f"{name} must have shape {shape} in the original face/edge order")
+        values, validity = evidence.to(device=tokens.device, dtype=tokens.dtype).chunk(2, dim=-1)
+        observed = validity > 0.5
+        return torch.cat((torch.where(observed, values, 0.0), observed.to(tokens.dtype)), dim=-1), observed.any(-1)
+
+    def forward(self, tokens, edge_index, evidence):
+        face, face_observed = self._masked_evidence(
+            evidence.get("hole_face_evidence"), (len(tokens), self.face_dim), "hole_face_evidence", tokens,
+        )
+        edge, edge_observed = self._masked_evidence(
+            evidence.get("hole_edge_evidence"), (edge_index.shape[1], self.edge_dim), "hole_edge_evidence", tokens,
+        )
+        face_embedding = self.face_encoder(face) * face_observed[:, None]
+        # Incoming relation embeddings act as messages on the original directed face graph.
+        messages = self.edge_encoder(edge) * edge_observed[:, None]
+        targets = edge_index[1]
+        incoming = messages.new_zeros(tokens.shape)
+        incoming.index_add_(0, targets, messages)
+        count = messages.new_zeros(len(tokens))
+        count.index_add_(0, targets, edge_observed.to(messages.dtype))
+        relation_embedding = incoming / count.clamp_min(1)[:, None]
+        return tokens + self.residual(torch.cat((face_embedding, relation_embedding), dim=-1))
+
+
+class InstanceRecognizer(TransferRecognizer):
+    """Single-part instance recognizer with a physical boundary auxiliary head.
+
+    ``boundary_logits`` use 1 = cut / different instance. Query classes 0..23
+    correspond to machining features; class 24 is a separate ``no_object`` class,
+    not a stock instance. Empty face graphs are rejected by the parsing pipeline.
+    """
+
+    def __init__(
+        self,
+        variant: str = "query",
+        num_queries: int = 64,
+        backbone_kwargs: dict[str, Any] | None = None,
+        backbone: nn.Module | None = None,
+        dropout: float = 0.1,
+        decoder_layers: int = 3,
+        use_geometry: bool = True,
+        hole_subtypes: bool = True,
+        geometry_face_dim: int = 32,
+        geometry_edge_dim: int = 12,
+    ):
+        if variant not in {"semantic", "boundary", "query", "unified"}:
+            raise ValueError("Unsupported recognition variant")
+        if num_queries < 1:
+            raise ValueError("num_queries must be positive")
+        if backbone is None:
+            from ..encoding.transformer_encoder import BRepTopologyBackbone
+
+            backbone = BRepTopologyBackbone(**(backbone_kwargs or {}))
+        super().__init__(backbone, num_classes=25)
+        self.variant = variant
+        self.num_queries = num_queries
+        self.use_geometry = variant == "unified" and use_geometry
+        self.hole_subtypes = variant == "unified" and hole_subtypes
+        dim = getattr(backbone, "token_dim", 256)
+        if variant != "semantic":
+            self.boundary_head = nn.Sequential(
+                nn.Linear(2 * dim + 16, 256), nn.GELU(), nn.Dropout(dropout),
+                nn.Linear(256, 1),
+            )
+        self.config = {
+            "variant": variant, "num_queries": num_queries,
+            "backbone_kwargs": dict(backbone_kwargs or {}),
+            "dropout": dropout, "decoder_layers": decoder_layers,
+        }
+        if variant in {"query", "unified"}:
+            self.query_embeddings = nn.Embedding(num_queries, dim)
+            decoder_layer = nn.TransformerDecoderLayer(
+                d_model=dim, nhead=8, dim_feedforward=1024, dropout=dropout,
+                activation="gelu", batch_first=True, norm_first=True,
+            )
+            self.query_decoder = nn.TransformerDecoder(
+                decoder_layer, num_layers=decoder_layers, norm=nn.LayerNorm(dim),
+            )
+            self.query_class_head = nn.Linear(dim, 25)
+            self.mask_embedding = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, dim))
+            self.mask_memory = nn.Linear(dim, dim)
+        if variant == "unified":
+            self.config.update(use_geometry=self.use_geometry, hole_subtypes=self.hole_subtypes,
+                               geometry_face_dim=geometry_face_dim, geometry_edge_dim=geometry_edge_dim)
+            if self.use_geometry:
+                self.geometry_fusion = GeometryFusion(dim, geometry_face_dim, geometry_edge_dim)
+            if self.hole_subtypes:
+                self.hole_subtype_head = nn.Linear(dim, UNKNOWN_HOLE_SUBTYPE_ID + 1)
+
+    def forward(self, prep_inputs, aag_inputs, dfs_perm=None, dfs_inv_perm=None, diagnostics=False,
+                *, geometry_evidence=None):
+        face_tokens = None
+        if self.use_geometry:
+            source = aag_inputs if geometry_evidence is None else geometry_evidence
+            tokens = self.backbone.face_tokenizer(prep_inputs)
+            face_tokens = self.geometry_fusion(tokens, aag_inputs["edge_index"], source)
+        features = self.forward_features(prep_inputs, aag_inputs, dfs_perm, dfs_inv_perm, face_tokens=face_tokens)
+        memory = features["face_context"]
+        if memory.shape[0] == 0:
+            raise ValueError("Cannot recognize instances in a zero-face part")
+        pairs, attrs = physical_pairs_and_attributes(aag_inputs)
+        out = {
+            "semantic_logits": features["semantic_logits"],
+            "physical_pairs": pairs,
+            "face_context": memory,
+        }
+        if self.variant != "semantic":
+            first, second = memory[pairs[0]], memory[pairs[1]]
+            pair_features = torch.cat(((first - second).abs(), first * second, attrs), dim=-1)
+            out["boundary_logits"] = self.boundary_head(pair_features).squeeze(-1)
+        if self.variant in {"query", "unified"}:
+            queries = self.query_decoder(self.query_embeddings.weight.unsqueeze(0), memory.unsqueeze(0))[0]
+            out["query_class_logits"] = self.query_class_head(queries)
+            out["mask_logits"] = self.mask_embedding(queries) @ self.mask_memory(memory).T
+            if self.hole_subtypes:
+                out["hole_subtype_logits"] = self.hole_subtype_head(queries)
+        if diagnostics:
+            out.update({key: value for key, value in features.items() if key != "semantic_logits"})
+        return out
+
+
+def load_query_initialization(model: InstanceRecognizer, checkpoint: dict) -> dict:
+    """Initialize unified shared tensors from a compatible fitted query model."""
+    config = checkpoint.get("model_config", {})
+    if model.variant != "unified" or config.get("variant") != "query" or "model_state_dict" not in checkpoint:
+        raise ValueError("Unified initialization requires a query checkpoint with model_config and model_state_dict")
+    if config.get("num_queries", 64) != model.num_queries:
+        raise ValueError("Query checkpoint capacity differs from unified num_queries")
+    source_backbone = config.get("backbone_kwargs", {})
+    target_backbone = model.config["backbone_kwargs"]
+    if source_backbone.get("use_absolute_position", True) != target_backbone.get("use_absolute_position", True):
+        raise ValueError("Query checkpoint positional embedding setting differs from unified backbone")
+    source, target = checkpoint["model_state_dict"], model.state_dict()
+    new_names = {name for name in target if name.startswith(("geometry_fusion.", "hole_subtype_head."))}
+    shared_names = set(target) - new_names
+    if set(source) != shared_names:
+        missing, extra = sorted(shared_names - set(source)), sorted(set(source) - shared_names)
+        raise ValueError(f"Incompatible query tensors. Missing: {missing}. Extra: {extra}")
+    mismatched = sorted(name for name in shared_names if source[name].shape != target[name].shape)
+    if mismatched:
+        raise ValueError(f"Incompatible query tensor shapes: {mismatched}")
+    model.load_state_dict(source, strict=False)
+    return {"copied_tensor_count": len(shared_names), "new_tensor_names": sorted(new_names)}
+
+
+def required_num_queries(instance_counts, minimum: int = 64) -> int:
+    """Freeze capacity from training/validation counts, never truncate instances."""
+    counts = [int(value) for value in instance_counts]
+    needed = max([minimum, *counts])
+    if minimum < 1 or any(value < 0 for value in counts):
+        raise ValueError("Query capacity and instance counts must be nonnegative")
+    return 1 << (needed - 1).bit_length()

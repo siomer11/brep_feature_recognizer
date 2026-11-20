@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>B-Rep 加工特征工作台</title><link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/hole.css"></head>
+<body>
+<header class="topbar"><div><div class="eyebrow">B-REP FEATURE RECOGNIZER</div><h1 id="workspace-title">加工特征工作台</h1></div><div class="model"><span class="status-dot"></span><span id="model-tag">正在连接识别引擎…</span></div></header>
+<div class="workspace">
+<aside class="sidebar">
+<section class="upload-panel"><button id="drop" class="drop-zone"><span class="upload-icon">↥</span><strong>打开 STEP 零件</strong><span>拖入 .step / .stp，或点击选择</span></button><input id="file" type="file" accept=".step,.stp" hidden><div id="queue-panel" class="queue-panel" hidden><label for="annotation-queue">实际零件标注队列 · Hole / Jixia</label><select id="annotation-queue" aria-label="实际零件标注队列"></select><button id="open-queue">打开队列零件</button><small>候选分区仍需人工复核几何家族；草稿不计入正式验收。</small></div><label id="upload-gt" class="upload-gt">可选真值 JSON<input id="truth-file" type="file" accept=".json"></label><p id="status" role="status">所有分析在本地完成，视图切换保留相机位置。</p></section>
+<section id="summary" class="panel"><div class="empty-title">等待零件</div><p>上传后查看面级语义、独立实例及真实中间计算结果。</p></section>
+<div id="assembly-panel" class="panel assembly-panel" role="region" aria-labelledby="assembly-title" hidden>
+  <div class="panel-title"><span id="assembly-title">装配体</span> <span id="solid-count" class="muted"></span></div>
+  <label for="solid-filter">显示实体</label>
+  <select id="solid-filter"><option value="">全部实体</option></select>
+  <label id="fastener-filter" class="fastener-filter" hidden>
+    <input id="hide-fasteners" type="checkbox">隐藏外螺纹紧固件
+  </label>
+  <p id="assembly-status" class="muted" aria-live="polite"></p>
+  <button id="locate-external-threads" hidden>选中此实体的外牙面</button>
+</div>
+<section class="panel"><div class="panel-title"><span id="instance-title">实例列表</span> <span id="instance-count" class="muted">0</span></div><div id="instance-list" class="scroll-list"><p class="muted">同类不同实例使用不同颜色。</p></div></section>
+<section class="panel"><div class="panel-title">面列表</div><input id="face-search" class="search" type="search" placeholder="查找面 ID 或类别"><div id="face-list" class="face-list"></div></section>
+<section id="hole-scope" class="panel" hidden><div class="panel-title">孔特征识别范围</div><p>加工方法依据成品几何推荐，供工艺选择参考。</p></section><section id="general-state" class="panel state-panel"><div class="panel-title">能力状态</div><p><i class="badge done">已接入</i> 真实解析与模型诊断</p><p id="instance-capability"><i class="badge">当前模型</i> 等待模型信息</p><p><i class="badge planned">后续</i> 参数回归 · 相似检索 · CAM</p><p class="muted">预训练属于训练实验，不是上传后的推理步骤。<a href="/static/experiments.html" target="_blank" rel="noopener">查看实验页 ↗</a></p></section>
+</aside>
+<main class="main">
+<nav id="stages" class="stages" aria-label="推理阶段"><button data-stage="geometry"><span>01</span>几何解析</button><button data-stage="local"><span>02</span>局部感知</button><button data-stage="encoding"><span>03</span><span id="encoding-stage-label">拓扑编码</span></button><button data-stage="prediction" class="active"><span>04</span>识别结果</button><button data-stage="errors"><span>05</span><span id="evidence-stage-label">误差诊断</span></button></nav>
+<section class="toolbar"><div class="controls"><label>着色<select id="color-mode"><option value="semantic">语义类别</option><option value="method" hidden>加工方法</option><option value="instance">独立实例</option></select></label><label id="truth-control" hidden>结果<select id="result-source"><option value="prediction">预测</option><option value="truth">真值</option><option value="annotation">人工标注草稿</option></select></label><label><input id="transparent-stock" type="checkbox"><span id="background-label">透明基体</span></label><label><input id="isolate" type="checkbox">隔离选择</label><label><input id="clipping" type="checkbox">剖切</label><input id="clip-position" type="range" min="-1" max="1" step="0.01" value="0" aria-label="剖切位置" disabled></div><div class="actions"><button id="reset-camera">适配视图</button><button id="screenshot">截图</button><button id="download-result">导出结果</button></div></section>
+<div id="viewport"><div id="empty-view"><div class="empty-mark">B</div><h2 id="empty-title">从几何到加工实例</h2><p>打开一个 STEP 零件开始分析</p><span>旋转 · 缩放 · 点选面 · Shift 多选</span></div><div id="view-caption">04 / 识别结果</div><div id="legend"></div><div id="info3d">尚未选择面</div><div id="dependency-error" hidden>三维静态资源缺失。请检查 web/vendor；面列表与标注仍可使用。</div></div>
+<section class="detail-row"><div class="panel detail-panel"><div class="panel-title" id="detail-title">选中面诊断</div><div id="details"><p class="muted">点击三维模型或左侧面列表；Shift 点击可多选。</p></div></div><div id="annotation-panel" class="panel annotation-panel"><div class="panel-title">实例标注与复核 <span class="badge">人工草稿</span></div><p class="muted">预测不会自动写成真值。逐面确认后分组；未确认与歧义面单独记录。</p><div class="annotation-controls"><label>类别<select id="annotation-class"></select></label><label>实例 ID<input id="annotation-id" type="number" min="0" value="0"></label><button id="assign-instance">将选中面分组</button><button id="mark-stock">标为毛坯</button><button id="mark-ignored">标为歧义</button><button id="clear-annotation">撤销所选标注</button></div><div class="annotation-footer"><span id="annotation-progress">已确认 0 / 0 面</span><button id="save-annotation" hidden>保存队列草稿</button><button id="export-annotation">导出标注 JSON</button></div></div></section>
+</main></div>
+<script src="/static/vendor/three.min.js"></script><script src="/static/vendor/OrbitControls.js"></script><script src="/static/app.js"></script>
+</body></html>

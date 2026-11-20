@@ -1,0 +1,1323 @@
+[
+  {
+    "part_id": 0,
+    "part_name": "part_000.step",
+    "step_path": "part_000.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.0,
+        "depth_mm": 28.0,
+        "counterbore_diameter_mm": 14.0,
+        "counterbore_depth_mm": 6.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "counterbore_hole"
+      },
+      {
+        "diameter_mm": 8.0,
+        "depth_mm": 28.0,
+        "counterbore_diameter_mm": 15.0,
+        "counterbore_depth_mm": 3.5,
+        "countersink_angle_deg": 90.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      },
+      {
+        "diameter_mm": 9.0,
+        "depth_mm": 14.7039,
+        "bottom_tip_angle_deg": 118.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      },
+      {
+        "diameter_mm": 9.0,
+        "depth_mm": 28.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "intersecting_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 1,
+    "part_name": "part_001.step",
+    "step_path": "part_001.step",
+    "gt_features": [
+      {
+        "diameter_mm": 10.4868,
+        "depth_mm": 14.6759,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "flat_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 2,
+    "part_name": "part_002.step",
+    "step_path": "part_002.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.6406,
+        "depth_mm": 16.4436,
+        "bottom_tip_angle_deg": 120.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 3,
+    "part_name": "part_003.step",
+    "step_path": "part_003.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.2171,
+        "depth_mm": 30.5821,
+        "counterbore_diameter_mm": 14.9897,
+        "counterbore_depth_mm": 6.1638,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "counterbore_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 4,
+    "part_name": "part_004.step",
+    "step_path": "part_004.step",
+    "gt_features": [
+      {
+        "diameter_mm": 10.7904,
+        "depth_mm": 29.0533,
+        "counterbore_diameter_mm": 16.854,
+        "counterbore_depth_mm": 3.0318,
+        "countersink_angle_deg": 90.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 5,
+    "part_name": "part_005.step",
+    "step_path": "part_005.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.4656,
+        "depth_mm": 29.8242,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "through_hole"
+      },
+      {
+        "diameter_mm": 10.8919,
+        "depth_mm": 29.8242,
+        "counterbore_diameter_mm": 16.5537,
+        "counterbore_depth_mm": 5.9002,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "counterbore_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 6,
+    "part_name": "part_006.step",
+    "step_path": "part_006.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.579,
+        "counterbore_diameter_mm": 13.4048,
+        "depth_mm": 29.4644,
+        "taper_angle_deg": 9.363,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 7,
+    "part_name": "part_007.step",
+    "step_path": "part_007.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.3478,
+        "depth_mm": 26.9637,
+        "counterbore_diameter_mm": 10.5758,
+        "chamfer_size_mm": 0.614,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "chamfered_filleted_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 8,
+    "part_name": "part_008.step",
+    "step_path": "part_008.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.7967,
+        "slot_length_mm": 18.9825,
+        "depth_mm": 25.8153,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 9,
+    "part_name": "part_009.step",
+    "step_path": "part_009.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.1613,
+        "depth_mm": 26.4989,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "intersecting_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 10,
+    "part_name": "part_010.step",
+    "step_path": "part_010.step",
+    "gt_features": [
+      {
+        "diameter_mm": 10.4125,
+        "depth_mm": 26.3066,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "through_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 11,
+    "part_name": "part_011.step",
+    "step_path": "part_011.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.9995,
+        "depth_mm": 11.7845,
+        "bottom_tip_angle_deg": 120.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      },
+      {
+        "diameter_mm": 7.7432,
+        "depth_mm": 24.8385,
+        "counterbore_diameter_mm": 16.0026,
+        "counterbore_depth_mm": 5.4103,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "multistep_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 12,
+    "part_name": "part_012.step",
+    "step_path": "part_012.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.5727,
+        "depth_mm": 15.0889,
+        "bottom_tip_angle_deg": 120.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 13,
+    "part_name": "part_013.step",
+    "step_path": "part_013.step",
+    "gt_features": [
+      {
+        "diameter_mm": 10.1736,
+        "depth_mm": 30.12,
+        "counterbore_diameter_mm": 17.0558,
+        "counterbore_depth_mm": 6.1776,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "counterbore_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 14,
+    "part_name": "part_014.step",
+    "step_path": "part_014.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.0729,
+        "depth_mm": 27.4937,
+        "counterbore_diameter_mm": 14.2985,
+        "counterbore_depth_mm": 2.6119,
+        "countersink_angle_deg": 100.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 15,
+    "part_name": "part_015.step",
+    "step_path": "part_015.step",
+    "gt_features": [
+      {
+        "diameter_mm": 6.351,
+        "depth_mm": 26.2511,
+        "counterbore_diameter_mm": 13.1254,
+        "counterbore_depth_mm": 5.3238,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "multistep_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 16,
+    "part_name": "part_016.step",
+    "step_path": "part_016.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.8561,
+        "counterbore_diameter_mm": 13.8376,
+        "depth_mm": 27.2511,
+        "taper_angle_deg": 10.445,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 17,
+    "part_name": "part_017.step",
+    "step_path": "part_017.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.1136,
+        "depth_mm": 25.0018,
+        "counterbore_diameter_mm": 12.3837,
+        "counterbore_depth_mm": 2.2111,
+        "countersink_angle_deg": 100.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      },
+      {
+        "diameter_mm": 10.6118,
+        "depth_mm": 25.0018,
+        "counterbore_diameter_mm": 12.1798,
+        "chamfer_size_mm": 0.784,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "chamfered_filleted_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 18,
+    "part_name": "part_018.step",
+    "step_path": "part_018.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.9094,
+        "slot_length_mm": 19.1401,
+        "depth_mm": 25.2185,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 19,
+    "part_name": "part_019.step",
+    "step_path": "part_019.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.8091,
+        "depth_mm": 29.0423,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "intersecting_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 20,
+    "part_name": "part_020.step",
+    "step_path": "part_020.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.5429,
+        "depth_mm": 31.6952,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "through_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 21,
+    "part_name": "part_021.step",
+    "step_path": "part_021.step",
+    "gt_features": [
+      {
+        "diameter_mm": 10.8938,
+        "depth_mm": 20.4352,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "flat_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 22,
+    "part_name": "part_022.step",
+    "step_path": "part_022.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.513,
+        "depth_mm": 14.9946,
+        "bottom_tip_angle_deg": 120.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 23,
+    "part_name": "part_023.step",
+    "step_path": "part_023.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.9169,
+        "counterbore_diameter_mm": 12.3701,
+        "depth_mm": 25.8357,
+        "taper_angle_deg": 9.852,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      },
+      {
+        "diameter_mm": 7.8839,
+        "depth_mm": 25.8357,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "intersecting_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 24,
+    "part_name": "part_024.step",
+    "step_path": "part_024.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.1605,
+        "depth_mm": 29.7557,
+        "counterbore_diameter_mm": 16.0424,
+        "counterbore_depth_mm": 3.9584,
+        "countersink_angle_deg": 82.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 25,
+    "part_name": "part_025.step",
+    "step_path": "part_025.step",
+    "gt_features": [
+      {
+        "diameter_mm": 6.8093,
+        "depth_mm": 24.6756,
+        "counterbore_diameter_mm": 14.0725,
+        "counterbore_depth_mm": 4.0832,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "multistep_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 26,
+    "part_name": "part_026.step",
+    "step_path": "part_026.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.9506,
+        "counterbore_diameter_mm": 12.4228,
+        "depth_mm": 24.8272,
+        "taper_angle_deg": 10.293,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 27,
+    "part_name": "part_027.step",
+    "step_path": "part_027.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.7343,
+        "depth_mm": 28.6485,
+        "counterbore_diameter_mm": 10.0923,
+        "chamfer_size_mm": 0.679,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "chamfered_filleted_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 28,
+    "part_name": "part_028.step",
+    "step_path": "part_028.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.2766,
+        "slot_length_mm": 17.6903,
+        "depth_mm": 27.8584,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 29,
+    "part_name": "part_029.step",
+    "step_path": "part_029.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.0355,
+        "slot_length_mm": 20.7246,
+        "depth_mm": 26.9199,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      },
+      {
+        "diameter_mm": 9.8586,
+        "depth_mm": 15.5555,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "flat_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 30,
+    "part_name": "part_030.step",
+    "step_path": "part_030.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.1946,
+        "depth_mm": 28.1654,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "through_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 31,
+    "part_name": "part_031.step",
+    "step_path": "part_031.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.7012,
+        "depth_mm": 18.6888,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "flat_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 32,
+    "part_name": "part_032.step",
+    "step_path": "part_032.step",
+    "gt_features": [
+      {
+        "diameter_mm": 10.2971,
+        "depth_mm": 16.7642,
+        "bottom_tip_angle_deg": 120.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 33,
+    "part_name": "part_033.step",
+    "step_path": "part_033.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.1871,
+        "depth_mm": 25.8417,
+        "counterbore_diameter_mm": 14.0736,
+        "counterbore_depth_mm": 5.6128,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "counterbore_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 34,
+    "part_name": "part_034.step",
+    "step_path": "part_034.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.7645,
+        "depth_mm": 26.5371,
+        "counterbore_diameter_mm": 17.6373,
+        "counterbore_depth_mm": 2.4639,
+        "countersink_angle_deg": 100.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 35,
+    "part_name": "part_035.step",
+    "step_path": "part_035.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.2798,
+        "depth_mm": 27.0903,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "through_hole"
+      },
+      {
+        "diameter_mm": 11.6802,
+        "depth_mm": 27.0903,
+        "counterbore_diameter_mm": 17.2399,
+        "counterbore_depth_mm": 4.6347,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "counterbore_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 36,
+    "part_name": "part_036.step",
+    "step_path": "part_036.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.5944,
+        "counterbore_diameter_mm": 13.4288,
+        "depth_mm": 31.1334,
+        "taper_angle_deg": 8.879,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 37,
+    "part_name": "part_037.step",
+    "step_path": "part_037.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.5796,
+        "depth_mm": 28.1509,
+        "counterbore_diameter_mm": 10.0056,
+        "chamfer_size_mm": 0.713,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "chamfered_filleted_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 38,
+    "part_name": "part_038.step",
+    "step_path": "part_038.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.1239,
+        "slot_length_mm": 18.4362,
+        "depth_mm": 24.7557,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 39,
+    "part_name": "part_039.step",
+    "step_path": "part_039.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.1556,
+        "depth_mm": 24.9821,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "intersecting_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 40,
+    "part_name": "part_040.step",
+    "step_path": "part_040.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.3728,
+        "depth_mm": 28.7951,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "through_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 41,
+    "part_name": "part_041.step",
+    "step_path": "part_041.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.5516,
+        "depth_mm": 16.0518,
+        "bottom_tip_angle_deg": 118.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      },
+      {
+        "diameter_mm": 7.1278,
+        "depth_mm": 25.1786,
+        "counterbore_diameter_mm": 14.7307,
+        "counterbore_depth_mm": 4.2878,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "multistep_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 42,
+    "part_name": "part_042.step",
+    "step_path": "part_042.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.6092,
+        "depth_mm": 16.356,
+        "bottom_tip_angle_deg": 120.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 43,
+    "part_name": "part_043.step",
+    "step_path": "part_043.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.0206,
+        "depth_mm": 25.5982,
+        "counterbore_diameter_mm": 18.453,
+        "counterbore_depth_mm": 6.717,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "counterbore_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 44,
+    "part_name": "part_044.step",
+    "step_path": "part_044.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.9879,
+        "depth_mm": 31.4205,
+        "counterbore_diameter_mm": 14.8907,
+        "counterbore_depth_mm": 3.3952,
+        "countersink_angle_deg": 82.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 45,
+    "part_name": "part_045.step",
+    "step_path": "part_045.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.718,
+        "depth_mm": 26.2916,
+        "counterbore_diameter_mm": 18.0173,
+        "counterbore_depth_mm": 4.0497,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "multistep_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 46,
+    "part_name": "part_046.step",
+    "step_path": "part_046.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.2765,
+        "counterbore_diameter_mm": 11.3695,
+        "depth_mm": 25.1227,
+        "taper_angle_deg": 9.314,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 47,
+    "part_name": "part_047.step",
+    "step_path": "part_047.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.9802,
+        "depth_mm": 29.7974,
+        "counterbore_diameter_mm": 17.7793,
+        "counterbore_depth_mm": 3.8995,
+        "countersink_angle_deg": 90.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      },
+      {
+        "diameter_mm": 11.0218,
+        "depth_mm": 29.7974,
+        "counterbore_diameter_mm": 12.6538,
+        "chamfer_size_mm": 0.816,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "chamfered_filleted_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 48,
+    "part_name": "part_048.step",
+    "step_path": "part_048.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.4751,
+        "slot_length_mm": 21.4592,
+        "depth_mm": 24.8732,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 49,
+    "part_name": "part_049.step",
+    "step_path": "part_049.step",
+    "gt_features": [
+      {
+        "diameter_mm": 11.3387,
+        "depth_mm": 28.8481,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "intersecting_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 50,
+    "part_name": "part_050.step",
+    "step_path": "part_050.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.1294,
+        "depth_mm": 26.9935,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "through_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 51,
+    "part_name": "part_051.step",
+    "step_path": "part_051.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.2392,
+        "depth_mm": 14.1996,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "flat_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 52,
+    "part_name": "part_052.step",
+    "step_path": "part_052.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.3328,
+        "depth_mm": 14.5964,
+        "bottom_tip_angle_deg": 118.0,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "conical_blind_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 53,
+    "part_name": "part_053.step",
+    "step_path": "part_053.step",
+    "gt_features": [
+      {
+        "diameter_mm": 6.8413,
+        "counterbore_diameter_mm": 10.6896,
+        "depth_mm": 28.948,
+        "taper_angle_deg": 7.606,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      },
+      {
+        "diameter_mm": 7.7194,
+        "depth_mm": 28.948,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "intersecting_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 54,
+    "part_name": "part_054.step",
+    "step_path": "part_054.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.7681,
+        "depth_mm": 26.2778,
+        "counterbore_diameter_mm": 13.1145,
+        "counterbore_depth_mm": 3.0752,
+        "countersink_angle_deg": 82.0,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "countersink_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 55,
+    "part_name": "part_055.step",
+    "step_path": "part_055.step",
+    "gt_features": [
+      {
+        "diameter_mm": 5.4502,
+        "depth_mm": 25.3971,
+        "counterbore_diameter_mm": 11.2637,
+        "counterbore_depth_mm": 5.1823,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "multistep_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 56,
+    "part_name": "part_056.step",
+    "step_path": "part_056.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.1,
+        "counterbore_diameter_mm": 14.2188,
+        "depth_mm": 28.0362,
+        "taper_angle_deg": 10.432,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "tapered_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 57,
+    "part_name": "part_057.step",
+    "step_path": "part_057.step",
+    "gt_features": [
+      {
+        "diameter_mm": 8.1837,
+        "depth_mm": 25.452,
+        "counterbore_diameter_mm": 9.2877,
+        "chamfer_size_mm": 0.552,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "chamfered_filleted_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 58,
+    "part_name": "part_058.step",
+    "step_path": "part_058.step",
+    "gt_features": [
+      {
+        "diameter_mm": 7.5379,
+        "slot_length_mm": 18.1566,
+        "depth_mm": 24.394,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      }
+    ]
+  },
+  {
+    "part_id": 59,
+    "part_name": "part_059.step",
+    "step_path": "part_059.step",
+    "gt_features": [
+      {
+        "diameter_mm": 9.4922,
+        "slot_length_mm": 17.752,
+        "depth_mm": 24.61,
+        "is_through": true,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "obround_slot_hole"
+      },
+      {
+        "diameter_mm": 11.6242,
+        "depth_mm": 11.7331,
+        "is_through": false,
+        "axis_vector": [
+          0.0,
+          0.0,
+          -1.0
+        ],
+        "type": "flat_blind_hole"
+      }
+    ]
+  }
+]

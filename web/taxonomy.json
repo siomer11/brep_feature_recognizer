@@ -1,0 +1,127 @@
+[
+  {
+    "class_id": 0,
+    "en": "chamfer",
+    "cn": "倒角"
+  },
+  {
+    "class_id": 1,
+    "en": "through_hole",
+    "cn": "直通孔"
+  },
+  {
+    "class_id": 2,
+    "en": "triangular_passage",
+    "cn": "三角通孔"
+  },
+  {
+    "class_id": 3,
+    "en": "rectangular_passage",
+    "cn": "矩形通孔"
+  },
+  {
+    "class_id": 4,
+    "en": "6sides_passage",
+    "cn": "六角通孔"
+  },
+  {
+    "class_id": 5,
+    "en": "triangular_through_slot",
+    "cn": "三角通槽"
+  },
+  {
+    "class_id": 6,
+    "en": "rectangular_through_slot",
+    "cn": "矩形通槽"
+  },
+  {
+    "class_id": 7,
+    "en": "circular_through_slot",
+    "cn": "圆弧通槽"
+  },
+  {
+    "class_id": 8,
+    "en": "rectangular_through_step",
+    "cn": "矩形通阶梯"
+  },
+  {
+    "class_id": 9,
+    "en": "2sides_through_step",
+    "cn": "双侧通阶梯"
+  },
+  {
+    "class_id": 10,
+    "en": "slanted_through_step",
+    "cn": "斜面通阶梯"
+  },
+  {
+    "class_id": 11,
+    "en": "Oring",
+    "cn": "O型圈环槽"
+  },
+  {
+    "class_id": 12,
+    "en": "blind_hole",
+    "cn": "盲孔"
+  },
+  {
+    "class_id": 13,
+    "en": "triangular_pocket",
+    "cn": "三角盲腔"
+  },
+  {
+    "class_id": 14,
+    "en": "rectangular_pocket",
+    "cn": "矩形盲腔"
+  },
+  {
+    "class_id": 15,
+    "en": "6sides_pocket",
+    "cn": "六角盲腔"
+  },
+  {
+    "class_id": 16,
+    "en": "circular_end_pocket",
+    "cn": "腰形圆端腔"
+  },
+  {
+    "class_id": 17,
+    "en": "rectangular_blind_slot",
+    "cn": "矩形盲槽"
+  },
+  {
+    "class_id": 18,
+    "en": "v_circular_end_blind_slot",
+    "cn": "纵向圆端槽"
+  },
+  {
+    "class_id": 19,
+    "en": "h_circular_end_blind_slot",
+    "cn": "横向圆端槽"
+  },
+  {
+    "class_id": 20,
+    "en": "triangular_blind_step",
+    "cn": "三角盲阶梯"
+  },
+  {
+    "class_id": 21,
+    "en": "circular_blind_step",
+    "cn": "圆弧盲阶梯"
+  },
+  {
+    "class_id": 22,
+    "en": "rectangular_blind_step",
+    "cn": "矩形盲阶梯"
+  },
+  {
+    "class_id": 23,
+    "en": "round",
+    "cn": "圆角"
+  },
+  {
+    "class_id": 24,
+    "en": "stock",
+    "cn": "毛坯基面"
+  }
+]

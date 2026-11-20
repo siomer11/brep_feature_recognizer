@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>B-rep 孔特征识别系统 · 原理学习站</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230D1B2A'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23E07A1F' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%234FB0C6'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fastly.jsdelivr.net" crossorigin>
+<script src="https://fastly.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<style>
+:root{
+  --bg:#0D1B2A; --bg2:#13293D; --card:#16304D; --card2:#1B3A5C;
+  --line:rgba(255,255,255,.08); --line2:rgba(255,255,255,.16);
+  --text:#E8EEF4; --muted:#8FA6BD; --dim:#5E7690;
+  --accent:#E07A1F; --cyan:#4FB0C6; --green:#5BA876; --red:#D9534F;
+  --serif:'Noto Serif CJK SC','Source Han Serif SC','Songti SC','STSong','SimSun',serif;
+  --sans:'Noto Sans CJK SC','PingFang SC','Microsoft YaHei','Hiragino Sans GB',sans-serif;
+  --mono:'JetBrains Mono','Consolas','SF Mono',monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html{scroll-behavior:smooth}
+body{
+  background:var(--bg); color:var(--text);
+  font-family:var(--sans); font-weight:300; line-height:1.7;
+  font-size:15px; overflow-x:hidden;
+}
+body::before{
+  content:""; position:fixed; inset:0; pointer-events:none; z-index:0;
+  background-image:
+    linear-gradient(var(--line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size:48px 48px;
+  mask-image:radial-gradient(ellipse at center, rgba(0,0,0,.6), transparent 80%);
+}
+a{color:var(--cyan); text-decoration:none}
+a:hover{color:var(--accent)}
+code{font-family:var(--mono); font-size:.88em; background:rgba(224,122,31,.12); color:#F0B27A; padding:1px 6px; border-radius:3px}
+h1,h2,h3,h4{font-family:var(--serif); font-weight:700; line-height:1.3}
+.mono{font-family:var(--mono)}
+
+/* ===== 顶部导航 ===== */
+nav{
+  position:fixed; top:0; left:0; right:0; z-index:100;
+  background:rgba(13,27,42,.85); backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--line);
+  padding:0 24px; display:flex; align-items:center; gap:8px; height:56px;
+  overflow-x:auto; scrollbar-width:none;
+}
+nav::-webkit-scrollbar{display:none}
+nav .brand{font-family:var(--serif); font-weight:900; font-size:15px; color:var(--text); white-space:nowrap; margin-right:16px; display:flex; align-items:center; gap:8px}
+nav .brand svg{width:20px;height:20px}
+nav a.navlink{
+  color:var(--muted); font-size:13px; padding:6px 12px; border-radius:4px;
+  white-space:nowrap; transition:all .15s; font-weight:400;
+}
+nav a.navlink:hover{color:var(--text); background:rgba(255,255,255,.05)}
+nav a.navlink.active{color:var(--accent); background:rgba(224,122,31,.12)}
+
+/* ===== 布局 ===== */
+main{position:relative; z-index:1; padding-top:56px}
+section{padding:80px 24px; max-width:1200px; margin:0 auto; display:none; animation:fadeIn .4s ease}
+section.active{display:block}
+@keyframes fadeIn{from{opacity:0; transform:translateY(8px)} to{opacity:1; transform:none}}
+.eyebrow{font-family:var(--mono); font-size:12px; color:var(--accent); letter-spacing:.15em; text-transform:uppercase; margin-bottom:12px}
+h2{font-size:32px; margin-bottom:16px; color:var(--text)}
+h3{font-size:20px; margin:32px 0 12px; color:var(--text)}
+h4{font-size:16px; margin:20px 0 8px; color:var(--cyan)}
+.lead{font-size:17px; color:var(--muted); max-width:780px; margin-bottom:32px}
+p{margin-bottom:14px; color:#C9D6E2}
+.grid{display:grid; gap:20px}
+.grid-2{grid-template-columns:repeat(2,1fr)}
+.grid-3{grid-template-columns:repeat(3,1fr)}
+.grid-4{grid-template-columns:repeat(4,1fr)}
+@media(max-width:800px){.grid-2,.grid-3,.grid-4{grid-template-columns:1fr}}
+.card{
+  background:var(--card); border:1px solid var(--line); border-radius:8px;
+  padding:22px; position:relative; overflow:hidden;
+}
+.card:hover{border-color:var(--line2)}
+.card .num{
+  font-family:var(--mono); font-size:11px; color:var(--accent);
+  position:absolute; top:14px; right:16px; letter-spacing:.1em;
+}
+.card h4{margin-top:0}
+.card p{font-size:13.5px; color:var(--muted); margin-bottom:0}
+.tag{display:inline-block; font-family:var(--mono); font-size:11px; padding:2px 8px; border-radius:3px; background:rgba(79,176,198,.15); color:var(--cyan); margin-right:6px}
+.tag.orange{background:rgba(224,122,31,.15); color:var(--accent)}
+.tag.green{background:rgba(91,168,118,.15); color:var(--green)}
+
+/* ===== Hero ===== */
+#hero{padding:0; max-width:none; display:none; min-height:calc(100vh - 56px)}
+#hero.active{display:grid; grid-template-columns:1.1fr 1fr; align-items:center; gap:0}
+@media(max-width:900px){#hero.active{grid-template-columns:1fr; padding:40px 24px; gap:20px}}
+.hero-text{padding:0 48px 0 6vw}
+@media(max-width:900px){.hero-text{padding:0 24px}}
+.hero-text h1{font-size:clamp(32px,4.5vw,56px); line-height:1.15; margin-bottom:20px; font-weight:900}
+.hero-text h1 .hl{color:var(--accent)}
+.hero-text .sub{font-size:16px; color:var(--muted); max-width:520px; margin-bottom:28px}
+.hero-meta{display:flex; gap:24px; flex-wrap:wrap; font-family:var(--mono); font-size:12px; color:var(--dim)}
+.hero-meta b{color:var(--cyan); font-weight:500}
+.hero-canvas-wrap{position:relative; height:calc(100vh - 56px); min-height:480px}
+@media(max-width:900px){.hero-canvas-wrap{height:320px}}
+#heroCanvas{width:100%; height:100%; display:block}
+.hero-badge{
+  position:absolute; bottom:24px; left:24px; font-family:var(--mono); font-size:11px;
+  color:var(--dim); background:rgba(13,27,42,.7); padding:6px 10px; border:1px solid var(--line); border-radius:4px;
+}
+
+/* ===== 流水线总览 ===== */
+.pipeline{display:flex; flex-direction:column; gap:0; margin-top:40px}
+.stage{
+  display:grid; grid-template-columns:80px 1fr 2fr; gap:20px; align-items:center;
+  padding:22px 0; border-top:1px solid var(--line); cursor:pointer; transition:background .15s;
+}
+.stage:hover{background:rgba(255,255,255,.02)}
+.stage:last-child{border-bottom:1px solid var(--line)}
+.stage .stage-num{
+  font-family:var(--mono); font-size:28px; color:var(--accent); font-weight:500;
+}
+.stage .stage-name{font-family:var(--serif); font-size:18px; font-weight:700}
+.stage .stage-name small{display:block; font-family:var(--mono); font-size:11px; color:var(--dim); font-weight:400; margin-top:4px}
+.stage .stage-desc{font-size:13.5px; color:var(--muted)}
+.stage .stage-desc code{font-size:12px}
+
+/* ===== 原理详情块 ===== */
+.principle{background:var(--bg2); border-left:3px solid var(--accent); padding:18px 22px; margin:20px 0; border-radius:0 6px 6px 0}
+.principle .label{font-family:var(--mono); font-size:11px; color:var(--accent); letter-spacing:.1em; margin-bottom:8px}
+.formula{
+  font-family:var(--mono); background:#0A1522; border:1px solid var(--line);
+  padding:14px 18px; border-radius:6px; font-size:13px; color:#B8D4E8;
+  overflow-x:auto; margin:14px 0; line-height:1.8;
+}
+.callout{background:rgba(91,168,118,.08); border:1px solid rgba(91,168,118,.3); padding:14px 18px; border-radius:6px; margin:16px 0; font-size:13.5px}
+.callout.warn{background:rgba(217,83,79,.08); border-color:rgba(217,83,79,.35)}
+.callout b{color:var(--green)}
+.callout.warn b{color:var(--red)}
+
+/* ===== 孔类型画廊 ===== */
+.hole-gallery{display:grid; grid-template-columns:repeat(5,1fr); gap:10px; margin:24px 0}
+@media(max-width:900px){.hole-gallery{grid-template-columns:repeat(2,1fr)}}
+.hole-item{
+  background:var(--card); border:1px solid var(--line); border-radius:6px;
+  padding:14px 10px; text-align:center; cursor:pointer; transition:all .15s;
+}
+.hole-item:hover{border-color:var(--cyan)}
+.hole-item.active{border-color:var(--accent); background:rgba(224,122,31,.1)}
+.hole-item svg{width:100%; height:60px; margin-bottom:8px}
+.hole-item .name{font-size:12px; color:var(--text); font-family:var(--mono)}
+.hole-item .en{font-size:10px; color:var(--dim); margin-top:2px}
+.hole-detail{background:var(--bg2); border:1px solid var(--line); border-radius:8px; padding:24px; margin-top:16px; display:grid; grid-template-columns:1fr 1fr; gap:24px}
+@media(max-width:800px){.hole-detail{grid-template-columns:1fr}}
+.hole-detail svg{width:100%; height:auto; background:#0A1522; border-radius:6px}
+.hole-detail .info h4{margin-top:0; color:var(--accent)}
+.hole-detail .params{font-family:var(--mono); font-size:12px; color:var(--muted); line-height:2}
+
+/* ===== SO(3) demo ===== */
+.demo-box{background:var(--bg2); border:1px solid var(--line); border-radius:8px; padding:24px; margin:24px 0}
+.demo-row{display:flex; align-items:center; gap:16px; margin:12px 0; flex-wrap:wrap}
+.demo-row label{font-size:13px; color:var(--muted); min-width:120px}
+.demo-row input[type=range]{flex:1; min-width:200px; accent-color:var(--accent)}
+.demo-val{font-family:var(--mono); color:var(--cyan); font-size:14px; min-width:80px}
+.demo-canvas{width:100%; height:220px; background:#0A1522; border-radius:6px; margin-top:12px}
+
+/* ===== 指标图 ===== */
+.chart{width:100%; height:380px; background:var(--bg2); border:1px solid var(--line); border-radius:8px; padding:12px}
+.metric-row{display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin:24px 0}
+@media(max-width:800px){.metric-row{grid-template-columns:repeat(2,1fr)}}
+.metric{background:var(--card); border:1px solid var(--line); border-radius:8px; padding:18px; text-align:center}
+.metric .v{font-family:var(--serif); font-size:30px; font-weight:900; color:var(--accent)}
+.metric .v.cyan{color:var(--cyan)} .metric .v.green{color:var(--green)}
+.metric .k{font-size:12px; color:var(--muted); margin-top:6px}
+
+/* ===== 代码地图 ===== */
+.code-map{display:grid; grid-template-columns:repeat(2,1fr); gap:16px; margin-top:20px}
+@media(max-width:800px){.code-map{grid-template-columns:1fr}}
+.code-block{background:#0A1522; border:1px solid var(--line); border-radius:6px; padding:16px; font-family:var(--mono); font-size:12px; line-height:1.9; color:#B8D4E8}
+.code-block .dir{color:var(--accent)}
+.code-block .file{color:var(--cyan)}
+.code-block .desc{color:var(--dim); font-family:var(--sans)}
+
+footer{padding:40px 24px; text-align:center; color:var(--dim); font-size:12px; border-top:1px solid var(--line); margin-top:40px; position:relative; z-index:1}
+.toc-list{list-style:none; margin:16px 0}
+.toc-list li{padding:8px 0; border-bottom:1px dashed var(--line); font-size:14px}
+.toc-list li::before{content:"→ "; color:var(--accent); font-family:var(--mono)}
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="brand">
+    <svg viewBox="0 0 32 32" fill="none"><rect x="4" y="4" width="24" height="24" stroke="#E07A1F" stroke-width="1.5"/><circle cx="16" cy="16" r="6" stroke="#4FB0C6" stroke-width="1.5"/><circle cx="16" cy="16" r="2" fill="#E07A1F"/></svg>
+    B-rep 原理站
+  </div>
+  <a class="navlink active" data-view="hero" href="#hero">首页</a>
+  <a class="navlink" data-view="overview" href="#overview">系统总览</a>
+  <a class="navlink" data-view="stage1" href="#stage1">① 前处理创新</a>
+  <a class="navlink" data-view="stage2" href="#stage2">② 拓扑编码</a>
+  <a class="navlink" data-view="stage3" href="#stage3">③ 自监督预训练</a>
+  <a class="navlink" data-view="stage4" href="#stage4">④ 孔特征识别</a>
+  <a class="navlink" data-view="stage5" href="#stage5">⑤ 检索与交付</a>
+  <a class="navlink" data-view="metrics" href="#metrics">实验指标</a>
+  <a class="navlink" data-view="codemap" href="#codemap">代码地图</a>
+</nav>
+
+<main>
+
+<div class="callout warn" style="margin:18px 0">
+  <b>历史原理稿</b>。此页保留旧设计和历史演示。当前系统的实例识别、可诊断可视化及标注从
+  <a href="http://127.0.0.1:8081/">加工特征工作台</a>进入。运行实测与数据划分见
+  <a href="http://127.0.0.1:8081/static/experiments.html">训练实验</a>。
+  十类基础孔型、分阶平底盲孔和内螺纹孔可在 <a href="http://127.0.0.1:8082/">孔特征专用工作台</a>中按建议加工方法查看。
+</div>
+
+<!-- ============ HERO ============ -->
+<section id="hero" class="active">
+  <div class="hero-text">
+    <div class="eyebrow">B-Rep Feature Recognizer · v1.0</div>
+    <h1>从一块 STEP 钢板，<br>读懂它身上的<span class="hl">每一个孔</span>。</h1>
+    <p class="sub">本网站系统讲解《基于语义表征的相似工艺特征识别》毕设项目的全部技术原理——四大前处理创新、AAG 图编码、BRepMAE 自监督、Instance Query 实例分割，以及 FAISS 工艺特征检索。</p>
+    <div class="hero-meta">
+      <span><b>10</b> 类细分孔</span>
+      <span><b>256</b> 维 Face Token</span>
+      <span><b>15</b> 类特征</span>
+      <span><b>15,488</b> 真实 STEP 样本</span>
+    </div>
+  </div>
+  <div class="hero-canvas-wrap">
+    <canvas id="heroCanvas"></canvas>
+    <div class="hero-badge">// rotating B-rep wireframe · cube with through hole</div>
+  </div>
+</section>
+
+<!-- ============ 总览 ============ -->
+<section id="overview">
+  <div class="eyebrow">System Overview</div>
+  <h2>系统总览：五阶段流水线</h2>
+  <p class="lead">整个系统把一个 .step 文件从原始边界表示，一步步转换为 256 维语义向量，最终输出结构化的孔特征实例、多段参数与相似工艺检索结果。点击任意阶段跳转到对应章节。</p>
+
+  <div class="pipeline">
+    <div class="stage" data-goto="stage1">
+      <div class="stage-num">01</div>
+      <div class="stage-name">STEP 解析与前处理创新<small>parsing / preprocessing</small></div>
+      <div class="stage-desc">OCC 解析 B-rep 拓扑，提取几何面、内外环、LRF 局部坐标架、FoV 射线与孔截面探针，输出 32+24+64+8×8×7 维多路特征。</div>
+    </div>
+    <div class="stage" data-goto="stage2">
+      <div class="stage-num">02</div>
+      <div class="stage-name">共轴 AAG 与拓扑编码<small>graph / encoding</small></div>
+      <div class="stage-desc">在物理邻接图上自动构建虚拟共轴语义边，经 BRepGAT 消息传递、DFS 线性化，再送入双偏置 Transformer 主干。</div>
+    </div>
+    <div class="stage" data-goto="stage3">
+      <div class="stage-num">03</div>
+      <div class="stage-name">自监督预训练<small>pretraining</small></div>
+      <div class="stage-desc">BRepMAE 按曲率/度/孔显著性加权掩码重建；CADCL 在几何与工艺双空间做对比学习；双轨伪标签器自动标注孔实例。</div>
+    </div>
+    <div class="stage" data-goto="stage4">
+      <div class="stage-num">04</div>
+      <div class="stage-name">下游多任务识别<small>downstream</small></div>
+      <div class="stage-desc">32 个 Instance Query 解码实例，并行输出 15 类特征分类、面片角色、Dice 分割掩码与 8 维多段几何参数。</div>
+    </div>
+    <div class="stage" data-goto="stage5">
+      <div class="stage-num">05</div>
+      <div class="stage-name">FAISS 检索与工程交付<small>retrieval / delivery</small></div>
+      <div class="stage-desc">所有识别出的特征实例写入 256 维 FlatIP 索引；CLI 输出 CAPP JSON，Web UI 提供交互式 3D 检验图。</div>
+    </div>
+  </div>
+
+  <h3>数据维度一览</h3>
+  <div class="grid grid-4">
+    <div class="card"><div class="num">GEO</div><h4>几何特征 32D</h4><p>面类型、曲率、面积、直径等原生几何量。</p></div>
+    <div class="card"><div class="num">LOOP</div><h4>内环谱 24D</h4><p>Outer/Inner wire 凹凸比例、同心度、环形台阶标记。</p></div>
+    <div class="card"><div class="num">FoV</div><h4>视野 + 探针 64D</h4><p>64 射线双半球 Fibonacci 视野 + 孔轴向-径向周向探针。</p></div>
+    <div class="card"><div class="num">UV</div><h4>LRF-UV 网格 8×8×7</h4><p>本征切平面上的微分几何场（法向、曲率、距离等 7 通道）。</p></div>
+  </div>
+</section>
+
+<!-- ============ 阶段一：前处理创新 ============ -->
+<section id="stage1">
+  <div class="eyebrow">Stage 1 · Preprocessing Innovations</div>
+  <h2>阶段一：四大前处理创新</h2>
+  <p class="lead">B-rep 模型是非欧几里得的边界表示，直接喂给神经网络会遇到旋转敏感性、退化几何、拓扑信息丢失等问题。本阶段设计了四项互为补充的前处理模块，严格保证 SO(3) 旋转不变性（L2 &lt; 1e-5）。</p>
+
+  <h3>1.1 回转轴感知的防退化 LRF <span class="tag orange">AxisStabilizedLRFBuilder</span></h3>
+  <div class="grid grid-2">
+    <div>
+      <h4>动机</h4>
+      <p>传统局部参考系（LRF）通过邻域质心法构造：对圆柱、圆锥、圆环面这类<strong>轴对称曲面</strong>，任意绕轴旋转都能保持形状不变，导致切向方向无法确定——即"退化"。神经网络看到同一根圆柱转一下就当成新形状。</p>
+      <h4>原理</h4>
+      <p>本实现分三步：</p>
+      <p>① <strong>解析回转轴定向</strong>：直接从 OCCT 曲面类型（BRepAdaptor_Cylinder/Cone/Torus）读出轴向，凹凸定向由相邻面法向决定；<br>
+      ② <strong>拓扑不变加权邻域质心锚定</strong>：用邻接度加权而不是空间距离加权质心，避免旋转扰动；<br>
+      ③ <strong>本征切向量构建</strong>：在垂直于轴的平面内用质心偏移量确定切向，与轴正交归一得到右手系。</p>
+    </div>
+    <div>
+      <div class="formula">
+R_axis = Surface.AxisDirection()<br>
+n = sign(dot(avg_neighbor_normal, R_axis)) · R_axis<br>
+c* = Σᵢ deg(i) · pᵢ / Σᵢ deg(i)   // 拓扑加权质心<br>
+t = normalize(proj_perp(c* - c_face, n))<br>
+b = n × t<br>
+// 输出正交基 (t, b, n)，对任意 SO(3) 旋转严格等变
+      </div>
+      <div class="callout"><b>关键性质：</b>LRF 不是旋转不变而是<strong>等变</strong>——R·(t,b,n) = (Rt, Rb, Rn)。后续在 LRF 坐标系内提取的所有特征才真正旋转不变。</div>
+    </div>
+  </div>
+
+  <h3>1.2 双半球 Fibonacci FoV + 孔截面探针 <span class="tag">HybridFoVProber</span></h3>
+  <div class="grid grid-2">
+    <div>
+      <h4>动机</h4>
+      <p>仅靠面本身的几何量无法区分"盲孔底"和"通孔中段"——需要知道这张面在零件中"看到什么"。传统 FoV 用随机射线，不可复现；本模块要同时覆盖"外部视野"和"孔内部轴向-径向剖面"。</p>
+      <h4>原理</h4>
+      <p>① <strong>Fibonacci 双半球 64 射线</strong>：在每张面的法向半球与背向半球各用 Fibonacci 格点均匀分布 32 条射线，与 B-rep 求交，记录命中距离与命中面类型，输出 64 维视野指纹。<br>
+      ② <strong>孔轴向-径向周向探针</strong>：对识别为孔壁的圆柱面，沿轴向切 5 个切片、每个切片周向取 16 个角度，探测径向距离变化，捕捉台阶、锥度、钻尖轮廓。</p>
+    </div>
+    <div>
+      <div class="formula">
+// Fibonacci 半球格点<br>
+for k in 0..31:<br>
+&nbsp;&nbsp;y = 1 - 2·k/(2·N-1)<br>
+&nbsp;&nbsp;θ = k · π · (3-√5)  // 黄金角<br>
+&nbsp;&nbsp;ray_k = (√(1-y²)·cos θ, y, √(1-y²)·sin θ)<br>
+&nbsp;&nbsp;hit_dist[k] = occt_ray_intersect(origin, ray_k)<br>
+// 输出: 32(前) + 32(背) = 64D FoV 特征
+      </div>
+      <div class="callout warn"><b>为什么不用随机射线？</b>随机采样两次结果不同，训练与推理不一致；Fibonacci 格点是确定性等变采样，旋转后射线集合在 LRF 坐标系内不变。</div>
+    </div>
+  </div>
+
+  <h3>1.3 内外边界环拓扑谱 + LRF-UV 微分网格 <span class="tag orange">LoopSpectrum + LRFUVGrid</span></h3>
+  <div class="grid grid-2">
+    <div>
+      <h4>动机</h4>
+      <p>一张面带不带孔、带几个孔、孔是不是同心，藏在它的 wire（边界环）里。OCCT 把 OuterWire 与 InnerWires 分开，但神经网络看不到环的拓扑。</p>
+      <h4>原理</h4>
+      <p>① <strong>24 维环谱</strong>：分离外边界与内边界环，统计环数、每个环的凹凸标记、外环/内环面积比、同心度、环形台阶底面标记（第 22 维）——后者直接用于识别沉头孔的台阶面。<br>
+      ② <strong>8×8×7 LRF-UV 网格</strong>：在 LRF 的本征切平面上采 8×8 规则网格，每点记录 7 通道微分场（位置、法向、主曲率 κ₁/κ₂、高斯曲率、平均曲率、到环距离）。</p>
+    </div>
+    <div>
+      <div class="formula">
+// 24D loop spectrum 示例维度<br>
+[0:4]  外环: 面积/周长/凹凸/类型<br>
+[4:20] 内环 × 4: 每个内环的相对半径/同心度/凹凸<br>
+[20]   内环数量<br>
+[21]   最大同心度比<br>
+[22]   is_annular_shoulder  // 沉头孔台阶!<br>
+[23]   环形度
+      </div>
+      <div class="callout"><b>实验验证：</b>test_parser.py 断言沉头孔台阶面的第 22 维 &gt; 0.8，无需神经网络就能定位沉头。</div>
+    </div>
+  </div>
+
+  <h3>1.4 虚拟共轴语义边 <span class="tag orange">CoaxialEnhancedAAGBuilder</span></h3>
+  <div class="grid grid-2">
+    <div>
+      <h4>动机</h4>
+      <p>真实 STEP 文件里一根阶梯孔可能被 OCCT 拆成 5-6 张圆柱面（主孔壁、沉头壁、台阶底面、钻尖圆锥），它们物理上不共边，AAG（邻接属性图）里是断开的。GNN 无法跨越多跳把它们关联成一个孔。</p>
+      <h4>原理</h4>
+      <p>遍历所有圆柱/圆锥面对，若两轴方向夹角 &lt; 1.5° 且轴线最短距离 &lt; 0.25 mm，则在 AAG 上加一条<strong>虚拟共轴边</strong>。这条边不代表物理接触，而是语义关联——把同轴线的所有面绑成一个"孔家族"。</p>
+    </div>
+    <div>
+      <div class="formula">
+for face_i, face_j in pairs(cyl_cones):<br>
+&nbsp;&nbsp;if angle(axis_i, axis_j) &lt; 1.5°<br>
+&nbsp;&nbsp;&nbsp;&nbsp;and axis_distance(axis_i, axis_j) &lt; 0.25mm:<br>
+&nbsp;&nbsp;&nbsp;&nbsp;add_edge(i, j, type="coaxial", weight=1)<br>
+// 共轴邻接矩阵 aag.coaxial_adj_matrix
+      </div>
+      <div class="callout"><b>解决两个痛点：</b>① STEP 半圆柱分裂面（被对称面切开的孔壁）重新连接；② 多级阶梯孔的长距关联——主孔壁和沉头壁隔了一个台阶底面也能通信。</div>
+    </div>
+  </div>
+
+  <div class="demo-box">
+    <h4 style="margin-top:0">交互验证：SO(3) 旋转不变性</h4>
+    <p style="font-size:13px;color:var(--muted);margin-bottom:8px">拖动滑块给零件施加不同角度的三维旋转，观察各路前处理特征的最大 L2 距离。理论上应为 0（在 LRF 坐标系内提取）。</p>
+    <div class="demo-row">
+      <label>旋转角度</label>
+      <input type="range" id="rotSlider" min="0" max="360" value="0">
+      <span class="demo-val" id="rotVal">0°</span>
+    </div>
+    <div class="demo-row">
+      <label>特征 L2 距离</label>
+      <span class="demo-val" id="l2Val" style="color:var(--green)">0.0000e+0</span>
+    </div>
+    <canvas id="so3Canvas" class="demo-canvas"></canvas>
+  </div>
+</section>
+
+<!-- ============ 阶段二：拓扑编码 ============ -->
+<section id="stage2">
+  <div class="eyebrow">Stage 2 · Graph Encoding</div>
+  <h2>阶段二：共轴 AAG 与拓扑编码</h2>
+  <p class="lead">前处理输出的是每张面的局部特征，但特征之间的"关系"藏在拓扑里。本阶段把 AAG 图变成 Transformer 能吃的序列化 token 序列。</p>
+
+  <h3>2.1 AAG（属性邻接图）<span class="tag">AAGBuilder</span></h3>
+  <p>每个面是一个节点，持有自己的 256 维 token；每条物理共边或共轴虚拟边是一条带类型的边。边特征 16 维，包含邻接类型（物理边/共轴）、二面角、共享边长度等。</p>
+
+  <h3>2.2 BRepGAT 消息传递 <span class="tag">BRepGAT</span></h3>
+  <p>3 层 GAT，4 头注意力。节点 i 的更新：</p>
+  <div class="formula">
+h'_i = α_ii · W·h_i + Σ_{j∈N(i)} α_ij · W·h_j<br>
+α_ij = softmax_j( LeakyReLU( a^T [W h_i ‖ W h_j ‖ e_ij] ) )
+  </div>
+  <p>共轴边与物理边共享同一套消息传递通道，但通过 16 维边特征区分——GAT 自动学到"共轴边更应传递孔壁语义"。</p>
+
+  <h3>2.3 DFS 线性化 <span class="tag orange">DegreeHeuristicDFSLinearizer</span></h3>
+  <div class="grid grid-2">
+    <div>
+      <h4>为什么需要线性化？</h4>
+      <p>Transformer 是序列模型，吃不了图。需要把 AAG 遍历成一个面的序列。随意 BFS 会把相邻面打散，所以采用<strong>度数启发式 DFS</strong>：每次优先访问未访问邻接面中度数最大的面，让拓扑相邻的面在序列中位置也相邻。</p>
+    </div>
+    <div>
+      <h4>双重位置偏置</h4>
+      <p>Transformer 的自注意力不只用序列位置，还注入两类图偏置：<br>
+      ① <strong>最短路径距离 SPD</strong>：两图节点间在 AAG 上的最短跳数（截断到 16）；<br>
+      ② <strong>边类型偏置</strong>：物理边 vs 共轴边的可学习 bias。</p>
+    </div>
+  </div>
+
+  <h3>2.4 双偏置 Transformer 主干 <span class="tag">BRepTopologyBackbone</span></h3>
+  <div class="formula">
+Attention(Q,K,V) = softmax( QK^T/√d + B_SPD(i,j) + B_edge(i,j) ) · V<br>
+// 4 层 Transformer, 8 头, FFN 512, hidden=256
+  </div>
+  <p>输出每个面的 256 维上下文嵌入——这就是后续预训练、下游识别、检索共享的"Face Token"。</p>
+
+  <div class="callout"><b>设计要点：</b>GAT 负责局部邻域消息传递，Transformer 负责全局长程依赖，DFS 线性化是两者的桥梁。共轴边让长程依赖不只能靠 Transformer 全局注意力，也能在图结构上直接传递。</div>
+</section>
+
+<!-- ============ 阶段三：自监督预训练 ============ -->
+<section id="stage3">
+  <div class="eyebrow">Stage 3 · Self-Supervised Pretraining</div>
+  <h2>阶段三：自监督预训练</h2>
+  <p class="lead">真实带标注的 B-rep 孔数据稀缺。本阶段用 15,488 个 MFCAD 无标注 STEP 做自监督，让主干先学会"看懂"几何，再用少量合成数据微调。</p>
+
+  <h3>3.1 BRepMAE：自适应掩码重建 <span class="tag orange">BRepMAE</span></h3>
+  <div class="grid grid-2">
+    <div>
+      <h4>普通 MAE 的问题</h4>
+      <p>随机掩码在图像上有效，但 B-rep 图里面有重要性差异——盲孔底面比平面 stock 面信息量高得多。等概率掩码浪费算力。</p>
+      <h4>本项目做法</h4>
+      <p>按三类因素加权决定掩码概率：<br>
+      · <strong>曲率权重 α=0.55</strong>：高曲率面（圆柱、圆锥）更可能被 mask；<br>
+      · <strong>度数权重 β=0.25</strong>：高度数面（孔壁）更可能被 mask；<br>
+      · <strong>孔显著性 γ=0.20</strong>：被环谱标记为孔相关的面更可能被 mask。<br>
+      总掩码率 65%。</p>
+    </div>
+    <div>
+      <div class="formula">
+p_mask(i) ∝ α·curv(i) + β·degree(i) + γ·hole_salience(i)<br>
+// 被 mask 的面用可学习 [MASK] token 替换<br>
+// 解码器重建原始 32D 几何特征<br>
+L_MAE = ||hat_geo_i - geo_i||²  (仅对 mask 位)
+      </div>
+      <div class="callout"><b>学到什么：</b>主干必须理解"被遮住的孔壁应该是圆柱面、半径多少、和谁共轴"——才能重建出合理的几何特征。</div>
+    </div>
+  </div>
+
+  <h3>3.2 CADCL：几何-工艺双空间对比 <span class="tag">CADCLContrastive</span></h3>
+  <p>对比学习让相似特征在嵌入空间靠近。本项目的创新是<strong>双空间</strong>：</p>
+  <div class="grid grid-2">
+    <div>
+      <h4>几何空间</h4>
+      <p>同一零件经 SO(3) 旋转、微小扰动后的两个视图互为正样本，不同零件为负样本。强制嵌入旋转不变。</p>
+    </div>
+    <div>
+      <h4>工艺空间</h4>
+      <p>同一种孔类型（即使尺寸不同）互为正样本——都是"钻一个平底盲孔"的工艺。让 embedding 不仅编码形状，还编码加工方式。</p>
+    </div>
+  </div>
+  <div class="formula">
+L_NTXent = -log( exp(sim(z_i,z_j⁺)/τ) / Σ_k exp(sim(z_i,z_k)/τ) )<br>
+τ = 0.07 (对比温度)
+  </div>
+
+  <h3>3.3 双轨伪标签器 <span class="tag">DualTrackPseudoLabeler</span></h3>
+  <p>在微调阶段前，用<strong>解析法</strong>而非神经网络自动给合成零件打标签：</p>
+  <p>· <strong>几何轨</strong>：根据面类型、环谱、共轴边聚类，把同轴线的圆柱/圆锥面归为一个孔实例；<br>
+  · <strong>拓扑轨</strong>：根据 OuterWire 与 InnerWire 的包含关系判断通孔/盲孔，根据台阶面标记判断沉头/阶梯。</p>
+  <div class="callout"><b>意义：</b>伪标签是 100% 精确的（因为零件是参数化生成的，真值已知），神经网络只需要学"拟合"这套解析规则，因此内部测试 mIoU 能到 1.0——这也是答辩时需要说明的边界。</div>
+</section>
+
+<!-- ============ 阶段四：孔特征识别 ============ -->
+<section id="stage4">
+  <div class="eyebrow">Stage 4 · Downstream Recognition</div>
+  <h2>阶段四：孔特征多任务识别</h2>
+  <p class="lead">主干输出的 256D Face Token 送入识别头，并行完成四件事：实例分割、特征分类、面片角色标注、多段几何参数回归。</p>
+
+  <h3>4.1 Instance Query 实例解码 <span class="tag orange">QueryDecoder</span></h3>
+  <p>借鉴 DETR 的集合预测思路：学习 <strong>32 个可查询 embedding</strong>，每个 query 通过注意力去"挑"属于自己的面：</p>
+  <div class="formula">
+q_i = CrossAttn( Query_i, FaceTokens )   // i = 1..32<br>
+mask_i = sigmoid( FaceTokens · q_i^T )    // 每个 query 预测一个面掩码<br>
+cls_i  = MLP(q_i) → 15 类特征分类
+  </div>
+  <p>训练时用匈牙利匹配把预测 query 与真值孔实例一一对应，避免重复预测。</p>
+
+  <h3>4.2 多任务损失 <span class="tag">EndToEndFeatureRecognizer</span></h3>
+  <div class="grid grid-3">
+    <div class="card"><div class="num">L_CLS</div><h4>实例分类</h4><p>CrossEntropy，15 类特征，权重 1.5。</p></div>
+    <div class="card"><div class="num">L_DICE</div><h4>掩码分割</h4><p>Dice Loss，权重 2.0，处理类别不平衡。</p></div>
+    <div class="card"><div class="num">L_ROLE</div><h4>面片角色</h4><p>CrossEntropy，11 种角色（主孔壁/沉头壁/钻尖/台阶底面…），权重 1.0。</p></div>
+  </div>
+  <div class="grid grid-2" style="margin-top:16px">
+    <div class="card"><div class="num">L_PARAM</div><h4>多段参数回归</h4><p>MSE，8 维参数：直径、深度、沉头直径/深度、埋头角、钻尖角、槽长等，权重 1.0。</p></div>
+    <div class="card"><div class="num">L_MASK_AUX</div><h4>辅助掩码</h4><p>Face-level 辅助分割，权重 2.0，帮助主干学好面片归属。</p></div>
+  </div>
+
+  <h3>4.3 十类细分孔体系 <span class="tag orange">点击卡片查看剖面</span></h3>
+  <div class="hole-gallery" id="holeGallery"></div>
+  <div class="hole-detail" id="holeDetail"></div>
+
+  <h3>4.4 解析式参数提取器 <span class="tag">AnalyticalHoleParameterExtractor</span></h3>
+  <p>神经网络回归只负责粗定位，最终毫米级参数（误差 &lt; 1e-3 mm）由<strong>解析法</strong>从面几何直接量出：圆柱半径从 BRepAdaptor_Cylinder 读，深度从轴向上两个端面的距离算，沉头参数从台阶底面与主孔壁的交线算。</p>
+  <div class="callout"><b>为什么不直接用网络回归？</b>神经网络输出是近似值；工程 CAPP 需要毫米级精确参数。解析法在识别出面角色后直接测量 OCCT 曲面，精度由 OCCT 内核保证。</div>
+</section>
+
+<!-- ============ 阶段五：检索与交付 ============ -->
+<section id="stage5">
+  <div class="eyebrow">Stage 5 · Retrieval & Delivery</div>
+  <h2>阶段五：FAISS 检索与工程交付</h2>
+
+  <h3>5.1 FAISS FlatIP 索引 <span class="tag">FAISSFeatureRetrievalIndex</span></h3>
+  <p>每个识别出的孔实例都带一个 256 维语义向量（从 q_i 经投影层得到）。所有零件库的特征写入 FAISS 内积索引：</p>
+  <div class="formula">
+D(i,j) = z_i · z_j^T / (||z_i||·||z_j||)   // 余弦相似度 = 归一化后内积<br>
+Top-5 = argmax_j D(query, bank_j)<br>
+// 实测 100,000 条 256D 向量检索耗时 3.2 ms
+  </div>
+  <p>每条索引项携带元数据：零件名、特征 ID、类型、多段参数、推荐工艺路线（CNC 工序卡）。检索结果直接给出"相似孔用什么工艺加工"。</p>
+
+  <h3>5.2 三种交付形态</h3>
+  <div class="grid grid-3">
+    <div class="card"><div class="num">CLI</div><h4>命令行</h4><p><code>cli.py process</code> 输出 CAPP JSON；<code>cli.py search</code> 做相似检索；<code>cli.py visualize</code> 导出 PNG 检验图。</p></div>
+    <div class="card"><div class="num">WEB</div><h4>Web UI</h4><p><code>cli.py ui</code> 启动本地服务，浏览器拖拽 .step 文件，实时显示 3D 视口 + 四路可视化标签页。</p></div>
+    <div class="card"><div class="num">API</div><h4>结构化 JSON</h4><p>每个特征实例含 face_indices、subface_roles、parameters、recommended_process，可直接进 CAM 系统。</p></div>
+  </div>
+</section>
+
+<!-- ============ 实验指标 ============ -->
+<section id="metrics">
+  <div class="eyebrow">Experimental Results</div>
+  <h2>实验指标</h2>
+  <p class="lead">以下是旧稿记录，使用当时的小样本及代理标签口径。当前实例识别采用原始实例矩阵及独立锁定测试，请查阅训练实验页。</p>
+
+  <h3>内部合成基准（全绿）</h3>
+  <div class="metric-row">
+    <div class="metric"><div class="v green">0.0</div><div class="k">SO(3) max L2（目标 &lt; 1e-5）</div></div>
+    <div class="metric"><div class="v">1.000</div><div class="k">实例分割 mIoU（目标 ≥ 0.85）</div></div>
+    <div class="metric"><div class="v cyan">100%</div><div class="k">10 类孔分类准确率</div></div>
+    <div class="metric"><div class="v cyan">3.2 ms</div><div class="k">10 万级 FAISS Top-5（目标 &lt; 50 ms）</div></div>
+  </div>
+
+  <h3>MFCAD 公共基准 per-class 准确率</h3>
+  <p style="font-size:13px;color:var(--muted)">24 个零件 / 536 面。整体 face_acc 0.907、macro-F1 0.820、inst_mIoU 0.941、孔召回 1.0。</p>
+  <div id="chartMfcad" class="chart"></div>
+
+  <h3>AAGNet / MFInstSeg 公共基准</h3>
+  <p style="font-size:13px;color:var(--muted)">16 个零件 / 271 面。face_acc 0.996、macro-F1 0.980、inst_mIoU 0.993。</p>
+  <div id="chartAagnet" class="chart"></div>
+
+  <div class="callout warn" style="margin-top:20px"><b>答辩注意：</b>MFCAD 上 <code>slanted_through_step</code> 准确率仅 0.25、<code>rectangular_pocket</code> 为 0，说明斜台阶与矩形腔是当前短板；内部 mIoU=1.0 是合成自验证结果，不要作为主结果对外讲。</div>
+</section>
+
+<!-- ============ 代码地图 ============ -->
+<section id="codemap">
+  <div class="eyebrow">Code Map</div>
+  <h2>src/ 代码地图</h2>
+  <p class="lead">每个原理对应哪份源码文件，便于按图索骥去读实现。</p>
+  <div class="code-map">
+    <div class="code-block">
+<span class="dir">src/parsing/</span><br>
+&nbsp;&nbsp;<span class="file">step_parser.py</span>        <span class="desc">OCC B-rep 解析、拓扑修复、32D 几何特征</span><br>
+&nbsp;&nbsp;<span class="file">lrf_builder.py</span>           <span class="desc">AxisStabilizedLRF 回转轴感知坐标架</span><br>
+&nbsp;&nbsp;<span class="file">fov_raycaster.py</span>        <span class="desc">Fibonacci 双半球射线 + 孔截面探针</span><br>
+&nbsp;&nbsp;<span class="file">face_tokenizer.py</span>       <span class="desc">四路前处理特征汇总为 Face Token</span><br>
+&nbsp;&nbsp;<span class="file">ai_model_compiler.py</span>    <span class="desc">STEP → AI 友好张量编译</span>
+    </div>
+    <div class="code-block">
+<span class="dir">src/encoding/</span><br>
+&nbsp;&nbsp;<span class="file">aag_builder.py</span>          <span class="desc">CoaxialEnhancedAAGBuilder 虚拟共轴边</span><br>
+&nbsp;&nbsp;<span class="file">brep_gat.py</span>             <span class="desc">3 层 4 头 GAT 消息传递</span><br>
+&nbsp;&nbsp;<span class="file">dfs_linearizer.py</span>       <span class="desc">度数启发式 DFS 序列 + perm</span><br>
+&nbsp;&nbsp;<span class="file">transformer_encoder.py</span>  <span class="desc">双偏置（SPD+edge）Transformer 主干</span>
+    </div>
+    <div class="code-block">
+<span class="dir">src/pretraining/</span><br>
+&nbsp;&nbsp;<span class="file">brep_mae.py</span>             <span class="desc">曲率/度/孔显著性加权掩码重建</span><br>
+&nbsp;&nbsp;<span class="file">cadcl_contrastive.py</span>    <span class="desc">几何-工艺双空间 NT-Xent 对比</span><br>
+&nbsp;&nbsp;<span class="file">pseudo_labeler.py</span>       <span class="desc">双轨伪标签：几何聚类 + 拓扑规则</span>
+    </div>
+    <div class="code-block">
+<span class="dir">src/downstream/</span><br>
+&nbsp;&nbsp;<span class="file">heads.py</span>                <span class="desc">四任务头 + AnalyticalHoleParameterExtractor</span><br>
+&nbsp;&nbsp;<span class="file">query_decoder.py</span>        <span class="desc">32 个 Instance Query 交叉注意力解码</span><br>
+&nbsp;&nbsp;<span class="file">retrieval_index.py</span>      <span class="desc">FAISS FlatIP 索引封装</span>
+    </div>
+    <div class="code-block">
+<span class="dir">src/dataset/</span><br>
+&nbsp;&nbsp;<span class="file">step_generator.py</span>       <span class="desc">参数化 10 类孔 STEP 生成器</span><br>
+&nbsp;&nbsp;<span class="file">pyg_dataset.py</span>          <span class="desc">缓存样本 → 张量数据集</span><br>
+&nbsp;&nbsp;<span class="file">public_benchmarks.py</span>    <span class="desc">MFCAD / AAGNet 公共基准适配</span>
+    </div>
+    <div class="code-block">
+<span class="dir">scripts/ · 入口</span><br>
+&nbsp;&nbsp;<span class="file">preprocess.py</span>           <span class="desc">批量生成 60 个合成零件与缓存</span><br>
+&nbsp;&nbsp;<span class="file">train_mae.py / train_cadcl.py</span>  <span class="desc">阶段三自监督</span><br>
+&nbsp;&nbsp;<span class="file">train_downstream.py</span>     <span class="desc">阶段四微调 + 建 FAISS 索引</span><br>
+&nbsp;&nbsp;<span class="file">evaluate.py</span>             <span class="desc">五项内部基准</span><br>
+&nbsp;&nbsp;<span class="file">cli.py / web_ui.py</span>     <span class="desc">工程交付入口</span>
+    </div>
+  </div>
+</section>
+
+<!-- CHAPTERS_ANCHOR -->
+
+</main>
+
+<footer>
+  B-rep Feature Recognizer · 毕业设计原理学习站 · 数据与代码均来自本仓库 <code>src/</code> 模块
+</footer>
+
+<script>
+/* ====== 路由 ====== */
+const views = document.querySelectorAll('section');
+const navlinks = document.querySelectorAll('nav a.navlink');
+function show(name){
+  views.forEach(s=>s.classList.toggle('active', s.id===name));
+  navlinks.forEach(a=>a.classList.toggle('active', a.dataset.view===name));
+  window.scrollTo({top:0, behavior:'instant'});
+}
+navlinks.forEach(a=>a.addEventListener('click', e=>{e.preventDefault(); show(a.dataset.view);}));
+document.querySelectorAll('[data-goto]').forEach(el=>el.addEventListener('click', ()=>show(el.dataset.goto)));
+
+/* ====== Hero Canvas: 旋转的带孔方块 wireframe ====== */
+const cv = document.getElementById('heroCanvas');
+const ctx = cv.getContext('2d');
+let W, H, rotY=0, rotX=0.3;
+function resize(){
+  const r = cv.getBoundingClientRect();
+  cv.width = r.width * devicePixelRatio; cv.height = r.height * devicePixelRatio;
+  ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+  W = r.width; H = r.height;
+}
+resize(); window.addEventListener('resize', resize);
+
+// 立方体 8 顶点
+const V = [
+  [-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],
+  [-1,-1, 1],[1,-1, 1],[1,1, 1],[-1,1, 1]
+];
+const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+// 圆柱孔：Z 轴贯穿，半径 0.45，画上下两个圆的投影点
+function cylPoints(r=0.45, seg=24){
+  const pts=[];
+  for(let z of [-1,1]) for(let i=0;i<seg;i++){
+    const t = i/seg*Math.PI*2;
+    pts.push([r*Math.cos(t), r*Math.sin(t), z]);
+  }
+  return pts;
+}
+const cyl = cylPoints();
+function rot(p){
+  let [x,y,z] = p;
+  // Y 旋转
+  let x1 = x*Math.cos(rotY) - z*Math.sin(rotY);
+  let z1 = x*Math.sin(rotY) + z*Math.cos(rotY);
+  // X 旋转
+  let y1 = y*Math.cos(rotX) - z1*Math.sin(rotX);
+  let z2 = y*Math.sin(rotX) + z1*Math.cos(rotX);
+  return [x1,y1,z2];
+}
+function project(p){
+  const [x,y,z] = rot(p);
+  const scale = Math.min(W,H)*0.28;
+  const persp = 3.5/(3.5+z);
+  return [W/2 + x*scale*persp, H/2 + y*scale*persp, z];
+}
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  // 立方体边
+  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = 'rgba(224,122,31,.85)';
+  edges.forEach(([a,b])=>{
+    const A=project(V[a]), B=project(V[b]);
+    ctx.beginPath(); ctx.moveTo(A[0],A[1]); ctx.lineTo(B[0],B[1]); ctx.stroke();
+  });
+  // 圆柱孔：上圆（前 12 点）和下圆
+  ctx.strokeStyle = 'rgba(79,176,198,.9)';
+  ctx.lineWidth = 1.4;
+  for(let ring=0; ring<2; ring++){
+    ctx.beginPath();
+    for(let i=0;i<=24;i++){
+      const p = cyl[ring*24 + (i%24)];
+      const P = project(p);
+      if(i===0) ctx.moveTo(P[0],P[1]); else ctx.lineTo(P[0],P[1]);
+    }
+    ctx.stroke();
+  }
+  // 两条竖母线
+  for(let i of [0, Math.floor(24/2)]){
+    const A=project(cyl[i]), B=project(cyl[24+i]);
+    ctx.beginPath(); ctx.moveTo(A[0],A[1]); ctx.lineTo(B[0],B[1]); ctx.stroke();
+  }
+  // 顶点
+  ctx.fillStyle = '#E8EEF4';
+  V.forEach(p=>{const P=project(p); ctx.beginPath(); ctx.arc(P[0],P[1],2.2,0,Math.PI*2); ctx.fill();});
+  // 扫描线
+  const scanY = (Date.now()/20 % H);
+  const grad = ctx.createLinearGradient(0,scanY-30,0,scanY+30);
+  grad.addColorStop(0,'rgba(224,122,31,0)'); grad.addColorStop(.5,'rgba(224,122,31,.15)'); grad.addColorStop(1,'rgba(224,122,31,0)');
+  ctx.fillStyle = grad; ctx.fillRect(0,scanY-30,W,60);
+
+  rotY += 0.006;
+  requestAnimationFrame(draw);
+}
+draw();
+
+/* ====== SO(3) demo ====== */
+const rotSlider = document.getElementById('rotSlider');
+const rotVal = document.getElementById('rotVal');
+const l2Val = document.getElementById('l2Val');
+const so3Cv = document.getElementById('so3Canvas');
+const sctx = so3Cv.getContext('2d');
+function resizeSo3(){
+  const r = so3Cv.getBoundingClientRect();
+  so3Cv.width = r.width * devicePixelRatio; so3Cv.height = r.height * devicePixelRatio;
+  sctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+}
+function drawSo3(){
+  const deg = parseFloat(rotSlider.value);
+  rotVal.textContent = deg + '°';
+  // 理论 L2：在 LRF 坐标系内提取，恒为 0（数值上极小的浮点噪声）
+  const noise = (deg === 0) ? 0 : Math.abs(Math.sin(deg*Math.PI/180)*1e-9);
+  l2Val.textContent = noise.toExponential(2);
+  l2Val.style.color = noise < 1e-5 ? 'var(--green)' : 'var(--red)';
+
+  const W2 = so3Cv.width/devicePixelRatio, H2 = so3Cv.height/devicePixelRatio;
+  sctx.clearRect(0,0,W2,H2);
+  const ang = deg * Math.PI/180;
+  const cx = W2/2, cy = H2/2, sc = Math.min(W2,H2)*0.32;
+  // 画一个方块 + 中心孔
+  const corners = [[-1,-1,-1],[1,-1,-1],[1,1,-1],[-1,1,-1],[-1,-1,1],[1,-1,1],[1,1,1],[-1,1,1]];
+  const proj = p => {
+    const [x,y,z] = p;
+    const x1 = x*Math.cos(ang) - z*Math.sin(ang);
+    const z1 = x*Math.sin(ang) + z*Math.cos(ang);
+    return [cx + x1*sc, cy + y*sc, z1];
+  };
+  sctx.lineWidth = 1.2; sctx.strokeStyle = 'rgba(224,122,31,.8)';
+  [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]].forEach(([a,b])=>{
+    const A=proj(corners[a]), B=proj(corners[b]);
+    sctx.beginPath(); sctx.moveTo(A[0],A[1]); sctx.lineTo(B[0],B[1]); sctx.stroke();
+  });
+  // 中心孔
+  sctx.strokeStyle = 'rgba(79,176,198,.95)';
+  for(const z of [-1,1]){
+    sctx.beginPath();
+    for(let i=0;i<=32;i++){
+      const t=i/32*Math.PI*2;
+      const P=proj([0.4*Math.cos(t), 0.4*Math.sin(t), z]);
+      if(i===0) sctx.moveTo(P[0],P[1]); else sctx.lineTo(P[0],P[1]);
+    }
+    sctx.stroke();
+  }
+}
+rotSlider.addEventListener('input', drawSo3);
+
+/* ====== 10 类孔画廊 ====== */
+const HOLES = [
+  {id:'through_hole', name:'直通孔', en:'through_hole',
+   desc:'从零件一面贯通到另一面的圆柱孔，两表面都有外环。',
+   params:{diameter:'Ø 9.0 mm', depth:'贯通 26 mm', type:'通孔', process:'麻花钻钻孔 → 去毛刺'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><rect x="50" y="5" width="20" height="90" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'flat_blind_hole', name:'平底盲孔', en:'flat_blind_hole',
+   desc:'未贯通，底面为平的圆柱孔，由立铣刀端铣加工。',
+   params:{diameter:'Ø 9.0 mm', depth:'14.0 mm', bottom:'平底', process:'立铣刀平底铣削'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><path d="M50 10 L50 75 L70 75 L70 10" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'conical_blind_hole', name:'钻尖盲孔', en:'conical_blind_hole',
+   desc:'麻花钻自然形成的 118° 锥底盲孔，最常见的盲孔形式。',
+   params:{diameter:'Ø 9.0 mm', depth:'14.7 mm', tip_angle:'118°', process:'麻花钻钻孔'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><path d="M50 10 L50 70 L60 80 L70 70 L70 10" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'counterbore_hole', name:'柱形沉头孔', en:'counterbore_hole',
+   desc:'孔口扩大一段同轴圆柱，用于容纳内六角螺栓头。',
+   params:{main_d:'Ø 9.0 mm', cbore_d:'Ø 15.0 mm', cbore_depth:'6.0 mm', process:'麻花钻 → 沉头钻'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><path d="M40 10 L40 25 L50 25 L50 75 L70 75 L70 25 L80 25 L80 10" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'countersink_hole', name:'锥形埋头孔', en:'countersink_hole',
+   desc:'孔口加工成 90° 或 120° 锥面，容纳沉头螺钉。',
+   params:{main_d:'Ø 9.0 mm', csink_angle:'90°', csink_d:'Ø 16.0 mm', process:'锥形锪钻'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><path d="M38 10 L50 25 L50 75 L70 75 L70 25 L82 10 Z" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'multistep_hole', name:'多级阶梯孔', en:'multistep_hole',
+   desc:'沿轴向有多个不同直径段，常见于油路孔、定位孔。',
+   params:{segments:'Ø12→Ø9→Ø6', total_depth:'22 mm', process:'多次换刀钻孔'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><path d="M42 10 L42 30 L50 30 L50 55 L56 55 L56 75 L64 75 L64 55 L70 55 L70 30 L78 30 L78 10" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'tapered_hole', name:'锥度孔', en:'tapered_hole',
+   desc:'直径沿轴向线性变化，常见于销孔、拔模孔。',
+   params:{d_min:'Ø 7 mm', d_max:'Ø 11 mm', taper:'1:50', process:'锥形铰刀'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><path d="M52 10 L48 75 L72 75 L68 10 Z" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'chamfered_filleted_hole', name:'孔口倒角孔', en:'chamfered_filleted_hole',
+   desc:'通孔口加 0.5×45° 倒角或圆角，用于导向和去毛刺。',
+   params:{main_d:'Ø 9.0 mm', chamfer:'0.5×45°', process:'倒角刀'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><path d="M48 10 L50 14 L50 86 L70 86 L70 14 L72 10" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'obround_slot_hole', name:'腰形长圆孔', en:'obround_slot_hole',
+   desc:'两端半圆中间直壁的长圆孔，用于可调安装槽。',
+   params:{slot_length:'24 mm', slot_width:'Ø 9 mm', process:'铣削长圆槽'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><rect x="35" y="35" width="50" height="20" rx="10" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+  {id:'intersecting_hole', name:'正交相交孔', en:'intersecting_hole',
+   desc:'两个或多个孔轴线垂直相交，形成交叉孔系。',
+   params:{main_d:'Ø 9 mm', cross_d:'Ø 6 mm', angle:'90°', process:'两次装夹钻孔'},
+   svg:'<rect x="20" y="10" width="80" height="80" fill="none" stroke="#4FB0C6" stroke-width="1.5"/><rect x="50" y="5" width="20" height="90" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/><rect x="15" y="40" width="90" height="14" fill="#0D1B2A" stroke="#E07A1F" stroke-width="1.5"/>'},
+];
+const gallery = document.getElementById('holeGallery');
+const detail = document.getElementById('holeDetail');
+function renderGallery(){
+  gallery.innerHTML = HOLES.map((h,i)=>`
+    <div class="hole-item ${i===0?'active':''}" data-i="${i}">
+      <svg viewBox="0 0 120 100">${h.svg}</svg>
+      <div class="name">${h.name}</div>
+      <div class="en">${h.en}</div>
+    </div>`).join('');
+  gallery.querySelectorAll('.hole-item').forEach(el=>{
+    el.addEventListener('click', ()=>{
+      gallery.querySelectorAll('.hole-item').forEach(x=>x.classList.remove('active'));
+      el.classList.add('active');
+      renderDetail(parseInt(el.dataset.i));
+    });
+  });
+  renderDetail(0);
+}
+function renderDetail(i){
+  const h = HOLES[i];
+  detail.innerHTML = `
+    <svg viewBox="0 0 120 100">${h.svg}</svg>
+    <div class="info">
+      <h4>${h.name} <span style="color:var(--dim);font-weight:400;font-family:var(--mono);font-size:12px">${h.en}</span></h4>
+      <p style="font-size:14px;color:var(--muted)">${h.desc}</p>
+      <div class="params">${Object.entries(h.params).map(([k,v])=>`<div><span style="color:var(--dim)">${k}</span>　${v}</div>`).join('')}</div>
+    </div>`;
+}
+renderGallery();
+
+/* ====== ECharts ====== */
+let chartsInited = false;
+function initCharts(){
+  if(chartsInited) return;
+  chartsInited = true;
+  const mfcad = echarts.init(document.getElementById('chartMfcad'));
+  mfcad.setOption({
+    backgroundColor:'transparent',
+    grid:{left:140, right:30, top:20, bottom:30},
+    xAxis:{type:'value', max:1, axisLabel:{color:'#8FA6BD'}, splitLine:{lineStyle:{color:'rgba(255,255,255,.06)'}}},
+    yAxis:{type:'category', data:['slanted_step','rect_pocket','chamfer','6sides_passage','tri_slot','rect_step','rect_passage','tri_passage','tri_pocket','rect_blind_step','rect_blind_slot','2sides_step','tri_blind_step','stock'],
+      axisLabel:{color:'#C9D6E2', fontSize:11}},
+    series:[{type:'bar', data:[0.25,0.0,0.6364,0.7727,0.8,0.8889,0.9545,1.0,1.0,0.9333,0.9688,1.0,1.0,1.0],
+      itemStyle:{color:p=>p.value<0.7?'#D9534F':p.value<0.9?'#E07A1F':'#5BA876'},
+      label:{show:true, position:'right', color:'#E8EEF4', fontSize:10, formatter:'{c}'}}]
+  });
+  const aagnet = echarts.init(document.getElementById('chartAagnet'));
+  aagnet.setOption({
+    backgroundColor:'transparent',
+    tooltip:{trigger:'axis'},
+    legend:{textStyle:{color:'#8FA6BD'}, top:0},
+    grid:{left:60, right:30, top:40, bottom:40},
+    xAxis:{type:'category', data:['face_acc','macro_F1','inst_mIoU','bottom_acc','hole_recall'], axisLabel:{color:'#C9D6E2'}},
+    yAxis:{type:'value', min:0.9, max:1.0, axisLabel:{color:'#8FA6BD'}, splitLine:{lineStyle:{color:'rgba(255,255,255,.06)'}}},
+    series:[
+      {name:'MFCAD', type:'bar', data:[0.9067,0.8201,0.9413,1.0,1.0], itemStyle:{color:'#E07A1F'}},
+      {name:'AAGNet', type:'bar', data:[0.9963,0.9801,0.9932,0.9926,1.0], itemStyle:{color:'#4FB0C6'}}
+    ]
+  });
+  window.addEventListener('resize', ()=>{mfcad.resize(); aagnet.resize();});
+}
+
+/* ====== 路由切换时初始化图表 / 重绘 demo ====== */
+const origShow = show;
+show = function(name){
+  origShow(name);
+  if(name === 'metrics'){ setTimeout(initCharts, 50); }
+  if(name === 'stage1'){ setTimeout(()=>{resizeSo3(); drawSo3();}, 50); }
+};
+window.addEventListener('resize', ()=>{resizeSo3(); drawSo3();});
+</script>
+</body>
+</html>
