@@ -67,9 +67,17 @@ class CoaxialEnhancedAAGBuilder:
         self,
         parsed: ParsedBRepModel,
         lrf_list: List[FaceLRFData],
+        *,
+        face_ids=None,
     ) -> AAGGraphData:
-        """构建包含物理共边与虚拟共轴边的属性邻接图."""
-        M = parsed.num_faces
+        """Build a complete graph or a subset in ascending canonical face order."""
+        ids = np.arange(parsed.num_faces) if face_ids is None else np.asarray(face_ids)
+        if (ids.ndim != 1 or not ids.size or not np.issubdtype(ids.dtype, np.integer)
+                or ids[0] < 0 or ids[-1] >= parsed.num_faces or np.any(ids[1:] <= ids[:-1])):
+            raise ValueError("face_ids must contain unique ascending canonical face IDs")
+        local_ids = np.full(parsed.num_faces, -1, dtype=np.int64)
+        local_ids[ids] = np.arange(len(ids))
+        M = len(ids)
         scale = max(parsed.characteristic_scale, 1e-6)
 
         physical_adj = np.zeros((M, M), dtype=np.int32)
@@ -79,12 +87,12 @@ class CoaxialEnhancedAAGBuilder:
         edge_attr_list: List[np.ndarray] = []
 
         # 1. 提取每张面片的代表旋转轴与轴基点（支持圆柱/圆锥/圆环与带圆形环的平面）
-        face_axis_valid = np.zeros(M, dtype=bool)
-        face_axis_dirs = np.zeros((M, 3), dtype=np.float64)
-        face_axis_locs = np.zeros((M, 3), dtype=np.float64)
-        face_radii = np.zeros(M, dtype=np.float64)
+        face_axis_valid = np.zeros(parsed.num_faces, dtype=bool)
+        face_axis_dirs = np.zeros((parsed.num_faces, 3), dtype=np.float64)
+        face_axis_locs = np.zeros((parsed.num_faces, 3), dtype=np.float64)
+        face_radii = np.zeros(parsed.num_faces, dtype=np.float64)
 
-        for i in range(M):
+        for i in ids:
             a_info = parsed.face_analytical_info[i]
             c_loops = parsed.inner_circle_loops.get(i, [])
             if a_info["has_axis"] and a_info["axis_dir"] is not None:
@@ -105,11 +113,12 @@ class CoaxialEnhancedAAGBuilder:
 
         # 2. 添加物理共边 (Physical Shared Edges)
         added_phys_pairs: Dict[Tuple[int, int], int] = {}
-        for i in range(M):
+        for local_i, i in enumerate(ids):
             for j, e_idx in parsed.face_adj_list[i]:
-                if i == j:
+                local_j = local_ids[j]
+                if i == j or local_j < 0:
                     continue
-                physical_adj[i, j] = 1
+                physical_adj[local_i, local_j] = 1
                 pair_key = (i, j)
                 if pair_key in added_phys_pairs:
                     continue
@@ -126,14 +135,14 @@ class CoaxialEnhancedAAGBuilder:
                     e_info=e_info,
                 )
                 added_phys_pairs[pair_key] = len(edge_attr_list)
-                src_list.append(i)
-                dst_list.append(j)
+                src_list.append(local_i)
+                dst_list.append(local_j)
                 edge_attr_list.append(attr)
 
         # 3. 检测并注入虚拟共轴/同心语义边 (Virtual Coaxial & Concentric Edges)
         pair_geo_matrix = np.zeros((M, M, 6), dtype=np.float32)
-        for i in range(M):
-            for j in range(M):
+        for local_i, i in enumerate(ids):
+            for local_j, j in enumerate(ids):
                 dist_c = float(np.linalg.norm(parsed.face_centroids[i] - parsed.face_centroids[j])) / scale
                 cos_n = float(np.dot(parsed.face_normals[i], parsed.face_normals[j]))
                 cos_ax = abs(float(np.dot(face_axis_dirs[i], face_axis_dirs[j])))
@@ -166,9 +175,9 @@ class CoaxialEnhancedAAGBuilder:
                         and perp_dist <= self.dist_tol_ratio
                     ):
                         is_coax = True
-                        coaxial_adj[i, j] = 1
+                        coaxial_adj[local_i, local_j] = 1
 
-                pair_geo_matrix[i, j] = np.array(
+                pair_geo_matrix[local_i, local_j] = np.array(
                     [
                         np.tanh(dist_c),
                         cos_n,
@@ -198,8 +207,8 @@ class CoaxialEnhancedAAGBuilder:
                             is_virtual_coax=True,
                             e_info=None,
                         )
-                        src_list.append(i)
-                        dst_list.append(j)
+                        src_list.append(local_i)
+                        dst_list.append(local_j)
                         edge_attr_list.append(attr)
 
         # 添加自环边保证图卷积稳定性
@@ -286,16 +295,8 @@ class CoaxialEnhancedAAGBuilder:
     ) -> np.ndarray:
         """利用 Floyd-Warshall 计算面片间最短拓扑路径距离矩阵 (M, M)."""
         M = physical_adj.shape[0]
-        spd = np.full((M, M), max_spd, dtype=np.int64)
+        spd = np.where(physical_adj > 0, 1, np.where(coaxial_adj > 0, 2, max_spd)).astype(np.int64)
         np.fill_diagonal(spd, 0)
-
-        for i in range(M):
-            for j in range(M):
-                if i != j:
-                    if physical_adj[i, j] > 0:
-                        spd[i, j] = 1
-                    elif coaxial_adj[i, j] > 0:
-                        spd[i, j] = 2
 
         for k in range(M):
             spd = np.minimum(spd, spd[:, k : k + 1] + spd[k : k + 1, :])

@@ -23,6 +23,8 @@ from src.instances.training import evaluate_test_from_manifest, train_from_manif
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", required=True)
+    parser.add_argument("--subtype-supplement-manifest",
+                        help="Audited supplement for training and separate subtype calibration")
     parser.add_argument("--variant", choices=("semantic", "boundary", "query", "unified"), default="query")
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--output-dir", required=True)
@@ -30,8 +32,12 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--num-queries", type=int, default=64)
+    parser.add_argument("--assembly-scope", choices=("whole", "solid"),
+                        help="Train per complete part or independently per solid; tests use checkpoint scope")
     parser.add_argument("--pretrained-backbone")
     parser.add_argument("--initialize-query", help="Query checkpoint fitted on this training partition")
+    parser.add_argument("--resize-query-initialization", action="store_true",
+                        help="Explicitly expand query embeddings during training using --seed")
     parser.add_argument("--no-hole-subtypes", action="store_true", help="Unified ablation with geometry and no subtype head")
     parser.add_argument("--hole-metrics", action="store_true", help="Report hole-family metrics for the query baseline")
     parser.add_argument("--compact", action="store_true", help="Use a smaller backbone and decoder for pipeline experiments")
@@ -57,8 +63,12 @@ def main():
         parser.error("--checkpoint is for --evaluate-test; training starts clean or from --pretrained-backbone")
     if args.external_evaluation and not args.evaluate_test:
         parser.error("--external-evaluation requires --evaluate-test")
-    if args.initialize_query and (args.variant != "unified" or args.pretrained_backbone or args.compact):
+    if args.subtype_supplement_manifest and args.evaluate_test:
+        parser.error("--subtype-supplement-manifest is only used during training")
+    if args.initialize_query and (args.variant != "unified" or args.pretrained_backbone or args.compact or args.evaluate_test):
         parser.error("--initialize-query requires unified mode and loads the query architecture and weights")
+    if args.resize_query_initialization and not args.initialize_query:
+        parser.error("--resize-query-initialization requires --initialize-query in training")
     if args.no_hole_subtypes and args.variant != "unified":
         parser.error("--no-hole-subtypes requires unified mode")
     result = evaluate_test_from_manifest(args) if args.evaluate_test else train_from_manifest(args)

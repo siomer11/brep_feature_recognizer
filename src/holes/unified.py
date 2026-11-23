@@ -1,15 +1,71 @@
 """Post-decode measurements and diagnostics for unified recognition."""
 from collections import Counter, defaultdict
+from copy import deepcopy
 
 from .assembly import recognize_hole_assembly
 from .crosswalk import HOLE_PARENT_IDS, HOLE_UNCONFIRMED_ID, compatible_subtypes, decode_hole_subtype
 from .taxonomy import HOLE_CLASSES, THREADED_HOLE_ID, hole_class
 
 
+def hole_geometry_view(rule_holes, instances, predicted_by_face):
+    """Expose measured hole candidates and their correspondence to the decoded masks."""
+    candidates = []
+    correspondence = defaultdict(list)
+    for rule_index, region in enumerate(rule_holes):
+        # An empty axis list is meaningful: the parent intersection alone
+        # supplies insufficient evidence for an individual bore.
+        for observation in region.get('axis_candidates', [region]):
+            members = observation['face_ids']
+            counts = Counter(predicted_by_face[f] for f in members if f in predicted_by_face)
+            overlaps = []
+            candidate_id = len(candidates)
+            for index, count in sorted(counts.items()):
+                instance = instances[index]
+                iou = count / (len(members) + len(instance['face_ids']) - count)
+                overlaps.append(dict(instance_id=index, class_id=instance['class_id'],
+                                     iou=iou, intersection_faces=count))
+                correspondence[index].append((candidate_id, iou))
+            subtype = observation['class_id']
+            category = hole_class(subtype) if subtype is not None else {}
+            candidates.append(dict(
+                candidate_id=candidate_id, source_rule_indices=observation.get('source_rule_indices', [rule_index]),
+                solid_id=region['solid_id'],
+                face_ids=members, subtype_id=subtype,
+                subtype_label=observation.get('subtype_label') or category.get('class_cn', '孔型未确认'),
+                parameters=observation['parameters'], evidence=observation['evidence'],
+                method_cn=category.get('method_cn'), face_roles=observation['face_roles'],
+                thread=observation.get('thread'), fastener_relation=observation.get('fastener_relation'),
+                query_overlaps=overlaps,
+            ))
+
+    reason = None
+    if candidates and not instances:
+        reason = 'no_query_instances'
+    elif candidates and all(instance['class_id'] in (1, 12) for instance in instances):
+        # Suggest the hole-only view only if every round-hole query is unresolved.
+        # Other general features, including polygonal holes, have their own taxonomy.
+        for index, instance in enumerate(instances):
+            matches = correspondence[index]
+            if len(matches) == 1:
+                candidate_id, iou = matches[0]
+                candidate = candidates[candidate_id]
+                if (iou >= .5 and len(candidate['query_overlaps']) == 1
+                        and instance['solid_id'] is not None and instance['solid_id'] == candidate['solid_id']):
+                    break
+        else:
+            reason = 'unresolved_round_hole_masks'
+    return dict(source='brep_geometry', candidates=candidates, suggested=reason is not None, reason=reason)
+
+
 def attach_hole_diagnostics(parsed, instances, outputs, trained_subtypes, subtype_threshold,
-                            diagnostics=False, solid_partition=None):
-    """Compare rule evidence to query masks in canonical face order."""
-    rule_holes, solids, owners = recognize_hole_assembly(parsed, solid_partition=solid_partition)
+                            diagnostics=False, solid_partition=None, *, rule_observations=None, supervised_subtypes=()):
+    """Compare masks to fresh or previously measured evidence for this parsed part."""
+    if rule_observations is None:
+        rule_holes, solids, owners = recognize_hole_assembly(parsed, solid_partition=solid_partition)
+    else:
+        # The returned diagnostics expose nested geometry and update per-solid
+        # counts. Keep every request's data separate from cached measurements.
+        rule_holes, solids, owners = deepcopy(rule_observations)
     predicted_by_face = {f: i for i, instance in enumerate(instances) for f in instance['face_ids']}
     rule_by_pred = defaultdict(list)
     rule_by_face = {}
@@ -36,7 +92,8 @@ def attach_hole_diagnostics(parsed, instances, outputs, trained_subtypes, subtyp
         )
         if parent not in HOLE_PARENT_IDS and not comparisons:
             continue
-        subtype = decode_hole_subtype(outputs, instance['query_id'], parent, trained_subtypes, subtype_threshold)
+        subtype = decode_hole_subtype(outputs, instance['query_id'], parent, trained_subtypes, subtype_threshold,
+                                      supervised_class_ids=supervised_subtypes)
         subtype_id = subtype['subtype_id']
         subtype['label'] = (HOLE_CLASSES[subtype_id]['cn'] if subtype_id != HOLE_UNCONFIRMED_ID else '孔型未确认')
         hole = dict(subtype=subtype, geometry_status='no_rule_overlap', conflicts=[])
@@ -83,7 +140,7 @@ def attach_hole_diagnostics(parsed, instances, outputs, trained_subtypes, subtyp
             hole['conflicts'].append('rule_parent_taxonomy_conflict')
         if subtype_id != HOLE_UNCONFIRMED_ID and subtype_id != rule_type:
             hole['conflicts'].append('neural_rule_subtype_difference')
-        if subtype_id == THREADED_HOLE_ID and rule.get('thread', {}).get('status') != 'modeled_internal_thread':
+        if subtype_id == THREADED_HOLE_ID and (rule.get('thread') or {}).get('status') != 'modeled_internal_thread':
             hole['conflicts'].append('internal_thread_geometry_unconfirmed')
         if exact and compatible and subtype_id in (rule_type, HOLE_UNCONFIRMED_ID):
             hole['machining_suggestion'] = dict(source='measured_geometry', method_id=category['method_id'],
@@ -102,4 +159,4 @@ def attach_hole_diagnostics(parsed, instances, outputs, trained_subtypes, subtyp
                                             if h.get('fastener_relation'))),
         unmatched_face_ids=sorted(rule_by_face.keys() - predicted_by_face.keys()),
     )
-    return solids, owners, (summary, rule_by_face)
+    return solids, owners, (summary, rule_by_face, hole_geometry_view(rule_holes, instances, predicted_by_face))

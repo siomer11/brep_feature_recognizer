@@ -22,13 +22,15 @@ from .decoding import decode_predictions
 from .losses import instance_loss
 from .metrics import aggregate_instance_reports, evaluate_instances, semantic_metrics
 from .model import InstanceRecognizer, load_query_initialization, required_num_queries
+from .scoped_training import decode_training_predictions, gather_scoped_outputs, solid_samples
+from .subtype_calibration import checkpoint_subtype_calibration, trusted_validation_support
 
 
 def read_manifest(path: str | Path) -> dict:
     manifest = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or not isinstance(manifest.get("splits"), dict):
         raise ValueError("Expected an audited manifest with a splits object")
-    owners, content_owners = {}, {}
+    owners, content_owners, family_owners = {}, {}, {}
     for split in ("train", "val", "test"):
         records = manifest["splits"].get(split, [])
         if not isinstance(records, list):
@@ -45,6 +47,12 @@ def read_manifest(path: str | Path) -> dict:
                 raise ValueError(f"Duplicate STEP contents: {part_id} and {content_owners[fingerprint]}")
             if fingerprint:
                 content_owners[fingerprint] = part_id
+            family = record.get("family_id")
+            if family is not None:
+                if not isinstance(family, str) or not family.strip() or family != family.strip():
+                    raise ValueError(f"Invalid family ID: {part_id}")
+                if family_owners.setdefault(family, split) != split:
+                    raise ValueError(f"Geometry family crosses splits: {family}")
     return manifest
 
 
@@ -53,7 +61,8 @@ def manifest_digest(path: str | Path) -> str:
     manifest = read_manifest(path)
     payload = {"data_version": manifest.get("data_version"), "splits": {
         split: sorted([
-            {key: record.get(key) for key in ("part_id", "step_sha256", "label_sha256")}
+            {**{key: record.get(key) for key in ("part_id", "step_sha256", "label_sha256")},
+             **({"family_id": record["family_id"]} if "family_id" in record else {})}
             for record in manifest["splits"].get(split, [])
         ], key=lambda record: record["part_id"])
         for split in ("train", "val", "test")
@@ -62,10 +71,12 @@ def manifest_digest(path: str | Path) -> str:
 
 
 def load_manifest_samples(path: str | Path, split: str, cache_dir: str | Path | None = None,
-                          *, geometry=False) -> list[dict]:
+                          *, geometry=False, assembly_scope="whole") -> list[dict]:
     """Load exactly one split, verifying saved hashes and face mapping on load."""
     if split not in {"train", "val", "test"}:
         raise ValueError("split must be train, val or test")
+    if assembly_scope not in {"whole", "solid"}:
+        raise ValueError("assembly_scope must be whole or solid")
     path = Path(path).resolve()
     manifest = read_manifest(path)
     records = manifest["splits"].get(split, [])
@@ -88,6 +99,11 @@ def load_manifest_samples(path: str | Path, split: str, cache_dir: str | Path | 
             add_geometry_evidence(sample, cache_dir)
         sample["manifest_part_id"] = record["part_id"]
         sample["manifest_split"] = split
+        sample["family_id"] = record.get("family_id")
+        if split == 'test' and manifest.get('source') == 'parametric_assembly_benchmark':
+            sample['assembly_benchmark_labels'] = json.loads(paths[1].read_text(encoding='utf-8-sig'))
+        if assembly_scope == "solid":
+            sample["scopes"] = solid_samples(sample)
         samples.append(sample)
     return samples
 
@@ -133,7 +149,15 @@ def _cpu_predictions(output):
 @torch.no_grad()
 def collect_predictions(model, samples, device):
     model.eval()
-    return [_cpu_predictions(forward_sample(model, sample, device)) for sample in samples]
+    predictions = []
+    for sample in samples:
+        scopes = sample.get("scopes")
+        if scopes is None:
+            predictions.append(_cpu_predictions(forward_sample(model, sample, device)))
+        else:
+            local = [_cpu_predictions(forward_sample(model, scope, device)) for scope in scopes]
+            predictions.append(gather_scoped_outputs(scopes, local, len(sample["face_ids"])))
+    return predictions
 
 
 def evaluate_cached_predictions(predictions, samples, variant, thresholds, *, diagnostics=False, summary_only=False,
@@ -147,7 +171,7 @@ def evaluate_cached_predictions(predictions, samples, variant, thresholds, *, di
     thresholds = dict(thresholds)
     subtype_threshold = thresholds.pop("subtype_threshold", .5)
     for output, sample in zip(predictions, samples):
-        predicted = decode_predictions(output, variant, **thresholds)
+        predicted = decode_training_predictions(output, variant, thresholds)
         truth = sample["gt_instances"]
         labels = np.asarray(sample["gt_face_labels"])
         report = evaluate_instances(predicted, truth, len(labels), include_per_class=not summary_only)
@@ -157,6 +181,7 @@ def evaluate_cached_predictions(predictions, samples, variant, thresholds, *, di
         semantic_pred.extend(output["semantic_logits"].argmax(-1).tolist())
         semantic_gt.extend(labels.tolist())
         per_part.append({"part_id": sample.get("manifest_part_id", sample.get("part_name")),
+                         "family_id": sample.get("family_id"),
                          "metrics": report, "predictions": predicted, "ground_truth": truth})
         for category, category_report in report["per_class"].items():
             by_class[int(category)].append(category_report)
@@ -226,18 +251,37 @@ def select_validation_thresholds(predictions, samples, variant, *, hole_ablation
     return best_thresholds, best_report
 
 
-def select_subtype_threshold(predictions, samples, variant, thresholds, trained_subtypes):
-    best, selected = None, .5
+def select_subtype_threshold(predictions, samples, variant, thresholds, trained_subtypes, *,
+                             validation_domain='primary'):
+    support = trusted_validation_support(samples)
+    eligible = sorted(support.keys() & set(trained_subtypes))
+    calibration = {
+        'status': 'no_trusted_validation' if trained_subtypes else 'no_trained_subtypes',
+        'source_split': 'val',
+        'validation_domain': validation_domain,
+        'trusted_support_by_class': {str(category): support[category] for category in sorted(support)},
+    }
+    if not eligible:
+        return calibration
+
+    best, selected, true_positives = None, None, {}
     for candidate in (.15, .3, .5, .7):
         report = evaluate_cached_predictions(predictions, samples, variant,
-            {**thresholds, "subtype_threshold": candidate}, trained_subtypes=trained_subtypes)
+            {**thresholds, "subtype_threshold": candidate}, trained_subtypes=eligible)
         metric = report["holes"]["subtypes"]
         if metric["macro_f1"] is None:
             continue
-        key = (metric["macro_f1"], -abs(candidate - .5))
+        macro_f1 = sum(metric['per_class'][str(category)]['f1'] for category in eligible) / len(eligible)
+        key = (macro_f1, -abs(candidate - .5))
         if best is None or key > best:
             best, selected = key, candidate
-    return selected, best[0] if best else 0.
+            true_positives = {str(category): metric['per_class'][str(category)]['tp'] for category in eligible}
+    if best is None:
+        return {**calibration, 'status': 'unscored_validation'}
+    calibration.update(true_positives_by_class=true_positives, validation_macro_f1=best[0])
+    if not any(true_positives.values()):
+        return {**calibration, 'status': 'no_validation_true_positives'}
+    return {**calibration, 'status': 'validated', 'threshold': selected}
 
 
 def train_epoch(model, samples, optimizer, device, *, seed, accumulation_steps=4, boundary_weight=1.0,
@@ -275,6 +319,15 @@ def save_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _lineage_values(provenance, field, splits=("train", "val")):
+    values = set()
+    while provenance:
+        for split in splits:
+            values.update(provenance.get(f"{split}_{field}", []))
+        provenance = provenance.get("initialization", {}).get("provenance", {})
+    return values
+
+
 def train_from_manifest(args):
     """Execute a clean, reproducible training run. Never loads the test split."""
     if args.epochs < 1:
@@ -285,16 +338,52 @@ def train_from_manifest(args):
     output_dir.mkdir(parents=True, exist_ok=True)
     unified = args.variant == "unified"
     report_holes = unified or getattr(args, "hole_metrics", False)
-    train_all = load_manifest_samples(args.manifest, "train", args.cache_dir, geometry=unified)
-    validation = load_manifest_samples(args.manifest, "val", args.cache_dir, geometry=unified)
+    assembly_scope = getattr(args, "assembly_scope", None) or "whole"
+    primary = read_manifest(args.manifest)
+    supplement_path = getattr(args, "subtype_supplement_manifest", None)
+    if supplement_path:
+        from .subtype_supplement import require_subtype_labels, validate_supplement
+
+        supplement = read_manifest(supplement_path)
+        validate_supplement(primary, supplement)
+    train_all = load_manifest_samples(args.manifest, "train", args.cache_dir, geometry=unified,
+                                      assembly_scope=assembly_scope)
+    validation = load_manifest_samples(args.manifest, "val", args.cache_dir, geometry=unified,
+                                       assembly_scope=assembly_scope)
     if not train_all or not validation:
         raise ValueError("Training requires nonempty train and val splits; no test fallback is permitted")
     training = nested_training_subset(train_all, args.label_fraction, args.seed)
+    subtype_validation = validation
+    supplement_provenance = None
+    if supplement_path:
+        extra_training = load_manifest_samples(supplement_path, "train", args.cache_dir, geometry=unified,
+                                               assembly_scope=assembly_scope)
+        subtype_validation = load_manifest_samples(supplement_path, "val", args.cache_dir, geometry=unified,
+                                                   assembly_scope=assembly_scope)
+        extra_selected = nested_training_subset(extra_training, args.label_fraction, args.seed)
+        require_subtype_labels(extra_selected, 'selected train subset')
+        require_subtype_labels(subtype_validation, 'val')
+        supplement_provenance = dict(
+            manifest_digest=manifest_digest(supplement_path), manifest_sha256=file_sha256(supplement_path),
+            source=supplement.get('source', 'unspecified'),
+            base_training_parts=len(training), supplemental_training_parts=len(extra_selected),
+            subtype_validation_parts=len(subtype_validation),
+            train_part_ids=[sample['manifest_part_id'] for sample in extra_selected],
+            val_part_ids=[sample['manifest_part_id'] for sample in subtype_validation],
+            family_ids_declared_in_both_manifests=all(
+                row.get('family_id') for manifest in (primary, supplement)
+                for records in manifest['splits'].values() for row in records),
+        )
+        train_all += extra_training
+        training += extra_selected
+    validation_lineage = validation if subtype_validation is validation else validation + subtype_validation
+    scoped_training = [scope for sample in training for scope in sample.get("scopes", (sample,))]
     train_all_hashes = {file_sha256(sample["step_path"]) for sample in train_all}
-    validation_hashes = {file_sha256(sample["step_path"]) for sample in validation}
+    validation_hashes = {file_sha256(sample["step_path"]) for sample in validation_lineage}
     if train_all_hashes & validation_hashes:
         raise ValueError("Training/validation STEP contents overlap")
-    counts = [len(sample["gt_instances"]) for sample in train_all + validation]
+    counts = [len(scope["gt_instances"]) for sample in train_all + validation_lineage
+              for scope in sample.get("scopes", (sample,))]
     num_queries = required_num_queries(counts, args.num_queries)
     backbone_kwargs = {"separate_relations": args.separate_relations,
                        "use_absolute_position": not args.no_absolute_position}
@@ -303,30 +392,33 @@ def train_from_manifest(args):
         backbone_kwargs.update(token_dim=64, gat_layers=1, tf_layers=1)
         decoder_layers = 1
     query_path = getattr(args, "initialize_query", None)
+    resize_query = getattr(args, "resize_query_initialization", False)
     initialization = {"kind": "random_clean_initialization"}
     if query_path:
         query = torch.load(query_path, map_location="cpu", weights_only=False)
         source = query.get("provenance", {})
-        source_hashes = set(source.get("train_step_hashes", [])) | set(source.get("val_step_hashes", []))
-        training_lineage = set(source.get("initialization", {}).get("provenance", {}).get("train_step_hashes", []))
-        source_hashes.update(training_lineage)
-        if not source.get("train_step_hashes") or not source.get("val_step_hashes") or not source_hashes.issubset(train_all_hashes | validation_hashes):
+        source_hashes = _lineage_values(source, "step_hashes")
+        if (not source.get("train_step_hashes") or not source.get("val_step_hashes")
+                or not source_hashes.issubset(train_all_hashes | validation_hashes)):
             raise ValueError("Query initialization requires traceable train/validation sources in this split")
-        if not (set(source["train_step_hashes"]) | training_lineage).issubset(train_all_hashes):
+        if (not _lineage_values(source, "step_hashes", ("train",)).issubset(train_all_hashes)
+                or not _lineage_values(source, "step_hashes", ("val",)).issubset(validation_hashes)):
             raise ValueError("Query weights may only be fitted using this training partition")
         config = query.get("model_config", {})
         backbone_kwargs = config.get("backbone_kwargs", {})
         decoder_layers = config.get("decoder_layers", 3)
-        if config.get("num_queries", 64) < max(counts):
-            raise ValueError("Query checkpoint capacity is below current training/validation requirements")
-        num_queries = config.get("num_queries", 64)
+        source_queries = config.get("num_queries", 64)
+        if not resize_query and source_queries < (num_queries if assembly_scope == "solid" else max(counts)):
+            raise ValueError("Query checkpoint capacity is below requirements; use --resize-query-initialization for training")
+        num_queries = max(source_queries, num_queries) if resize_query else source_queries
     model = InstanceRecognizer(
         variant=args.variant, num_queries=num_queries, backbone_kwargs=backbone_kwargs, decoder_layers=decoder_layers,
         hole_subtypes=not getattr(args, "no_hole_subtypes", False),
     ).to(device)
     if query_path:
         initialization = {"kind": "explicit_query_checkpoint", "sha256": file_sha256(query_path),
-                          "provenance": source, **load_query_initialization(model, query)}
+                          "provenance": source, **load_query_initialization(
+                              model, query, query_resize_seed=args.seed if resize_query else None)}
     if args.pretrained_backbone:
         pretrained = torch.load(args.pretrained_backbone, map_location="cpu", weights_only=False)
         if "backbone_state_dict" not in pretrained:
@@ -355,17 +447,21 @@ def train_from_manifest(args):
     provenance = {
         "source_manifest_digest": manifest_digest(args.manifest),
         "manifest_sha256": file_sha256(args.manifest), "data_version": DATA_VERSION,
-        "source": read_manifest(args.manifest).get("source", "unspecified"),
+        "source": primary.get("source", "unspecified"),
         "seed": args.seed, "label_fraction": args.label_fraction, "initialization": initialization,
         "train_part_ids": [sample.get("manifest_part_id") for sample in training],
         "train_fingerprints": [sample["fingerprint"] for sample in training],
-        "val_fingerprints": [sample["fingerprint"] for sample in validation],
+        "val_fingerprints": [sample["fingerprint"] for sample in validation_lineage],
         "train_step_hashes": sorted({file_sha256(sample["step_path"]) for sample in training}),
         "val_step_hashes": sorted(validation_hashes),
+        "train_family_ids": sorted({sample["family_id"] for sample in training if sample["family_id"]}),
+        "val_family_ids": sorted({sample["family_id"] for sample in validation_lineage if sample["family_id"]}),
         "test_accessed": False, "freeze_backbone": args.freeze_backbone,
         "torch_version": torch.__version__, "device": str(device),
     }
-    extra_checkpoint_fields = {}
+    if supplement_provenance is not None:
+        provenance["subtype_supplement"] = supplement_provenance
+    extra_checkpoint_fields = {"assembly_scope": assembly_scope}
     trained_subtypes = ()
     if unified:
         from src.holes.evidence import HOLE_EVIDENCE_VERSION
@@ -379,10 +475,11 @@ def train_from_manifest(args):
     if report_holes:
         extra_checkpoint_fields["report_holes"] = True
     save_json(output_dir / "run_config.json", {**vars(args), "provenance": provenance,
-               "num_queries": num_queries, "num_train": len(training), "num_val": len(validation)})
+               "num_queries": num_queries, "num_train": len(training), "num_val": len(validation),
+               "num_train_scopes": len(scoped_training)})
     best_key, history = None, []
     for epoch in range(1, args.epochs + 1):
-        losses = train_epoch(model, training, optimizer, device, seed=args.seed + epoch,
+        losses = train_epoch(model, scoped_training, optimizer, device, seed=args.seed + epoch,
                              accumulation_steps=args.accumulation_steps, boundary_weight=args.boundary_weight,
                              freeze_backbone=args.freeze_backbone)
         predictions = collect_predictions(model, validation, device)
@@ -390,11 +487,18 @@ def train_from_manifest(args):
             predictions, validation, args.variant, hole_ablation=report_holes)
         metrics = validation_report["instances"]
         key = (metrics["pq"], metrics["f1_exact"], metrics["f1_75"])
-        if trained_subtypes:
-            threshold, subtype_f1 = select_subtype_threshold(predictions, validation, args.variant,
-                                                              thresholds, trained_subtypes)
-            thresholds["subtype_threshold"] = threshold
-            key += (subtype_f1,)
+        if unified:
+            separate_subtype_validation = subtype_validation is not validation
+            subtype_predictions = (collect_predictions(model, subtype_validation, device)
+                                   if trained_subtypes and separate_subtype_validation else predictions)
+            calibration = select_subtype_threshold(subtype_predictions, subtype_validation, args.variant,
+                thresholds, trained_subtypes, validation_domain='supplemental' if separate_subtype_validation else 'primary')
+            if calibration['status'] == 'validated':
+                thresholds['subtype_threshold'] = calibration['threshold']
+                if not separate_subtype_validation:
+                    key += (calibration['validation_macro_f1'],)
+            extra_checkpoint_fields['hole_subtype_calibration'] = calibration
+            validation_report['hole_subtype_calibration'] = calibration
         record = {"epoch": epoch, "losses": losses, "val": metrics, "thresholds": thresholds,
                   "learning_rates": [group["lr"] for group in optimizer.param_groups]}
         history.append(record)
@@ -410,10 +514,19 @@ def train_from_manifest(args):
         save_json(output_dir / "history.json", history)
     checkpoint = torch.load(output_dir / "best.pt", map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model_state_dict"])
+    calibration = checkpoint_subtype_calibration(checkpoint, head_enabled=unified and model.hole_subtypes)
     final = evaluate_cached_predictions(collect_predictions(model, validation, device), validation,
         args.variant, checkpoint["thresholds"], diagnostics=True,
-        report_holes=report_holes, trained_subtypes=trained_subtypes)
-    final.update({"split": "val", "provenance": provenance, "checkpoint_epoch": checkpoint["epoch"]})
+        report_holes=report_holes, trained_subtypes=calibration['validated_class_ids'])
+    if unified:
+        final['hole_subtype_calibration'] = calibration
+        if subtype_validation is not validation and calibration['status'] == 'validated':
+            subtype_report = evaluate_cached_predictions(
+                collect_predictions(model, subtype_validation, device), subtype_validation,
+                args.variant, checkpoint['thresholds'], trained_subtypes=calibration['validated_class_ids'])
+            final['supplemental_subtype_validation'] = subtype_report['holes']['subtypes']
+    final.update({"split": "val", "provenance": provenance, "checkpoint_epoch": checkpoint["epoch"],
+                  "assembly_scope": assembly_scope})
     save_json(output_dir / "best_val_report.json", final)
     return {"checkpoint": str((output_dir / "best.pt").resolve()), "best_val": final["instances"],
             "num_train": len(training), "num_val": len(validation), "test_accessed": False}
@@ -430,38 +543,55 @@ def evaluate_test_from_manifest(args):
     actual_digest = manifest_digest(args.manifest)
     if trained_digest != actual_digest and not args.external_evaluation:
         raise ValueError("Manifest differs from training; use --external-evaluation only for a separately declared domain")
+    assembly_scope = checkpoint.get("assembly_scope", "whole")
+    if getattr(args, "assembly_scope", None) not in (None, assembly_scope):
+        raise ValueError("Test assembly scope must match the frozen validation protocol")
     model = InstanceRecognizer(**checkpoint["model_config"]).to(device)
     model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-    if model.variant == "unified" and model.use_geometry:
+    geometry = model.variant == "unified" and model.use_geometry
+    if geometry:
         from src.holes.evidence import HOLE_EVIDENCE_VERSION
         if checkpoint.get("hole_evidence_version") != HOLE_EVIDENCE_VERSION:
             raise ValueError("Checkpoint hole evidence schema does not match the extractor")
-        samples = load_manifest_samples(args.manifest, "test", args.cache_dir, geometry=True)
-    else:
-        samples = load_manifest_samples(args.manifest, "test", args.cache_dir)
+    load_options = {"geometry": True} if geometry else {}
+    if assembly_scope == "solid":
+        load_options["assembly_scope"] = assembly_scope
+    samples = load_manifest_samples(args.manifest, "test", args.cache_dir, **load_options)
     if not samples:
         raise ValueError("Locked test split is empty")
     provenance = checkpoint.get("provenance", {})
-    known_hashes = set(provenance.get("train_step_hashes", [])) | set(provenance.get("val_step_hashes", []))
-    pretrained = provenance.get("initialization", {}).get("provenance", {})
-    known_hashes.update(pretrained.get("train_step_hashes", []))
-    known_hashes.update(pretrained.get("val_step_hashes", []))
+    known_hashes = _lineage_values(provenance, "step_hashes")
     if not provenance.get("train_step_hashes") or not provenance.get("val_step_hashes"):
         raise ValueError("Test evaluation requires traceable training and validation STEP hashes")
     if known_hashes.intersection(file_sha256(sample["step_path"]) for sample in samples):
         raise ValueError("Test STEP contents overlap training, validation or pretraining, including external evaluation")
-    if model.variant in {"query", "unified"} and any(len(sample["gt_instances"]) > model.num_queries for sample in samples):
+    if _lineage_values(provenance, "family_ids").intersection(sample.get("family_id") for sample in samples):
+        raise ValueError("Test geometry families overlap training or validation lineage")
+    if model.variant in {"query", "unified"} and any(
+        len(scope["gt_instances"]) > model.num_queries for sample in samples for scope in sample.get("scopes", (sample,))
+    ):
         raise ValueError("Test instance count exceeds frozen query capacity; report this limitation without truncating truth")
-    supervision = checkpoint.get("hole_subtype_supervision", {})
-    trained_subtypes = (supervision.get("trained_class_ids", []) if model.variant == "unified" and model.hole_subtypes
-                        and supervision.get("matched_training_instances", 0) > 0 else ())
+    unified = model.variant == 'unified'
+    calibration = checkpoint_subtype_calibration(checkpoint, head_enabled=unified and model.hole_subtypes)
+    thresholds = dict(checkpoint['thresholds'])
+    if unified and calibration['threshold'] is None:
+        thresholds.pop('subtype_threshold', None)
     report = evaluate_cached_predictions(collect_predictions(model, samples, device), samples,
-        model.variant, checkpoint["thresholds"], diagnostics=True,
+        model.variant, thresholds, diagnostics=True,
         report_holes=checkpoint.get("report_holes", False) or getattr(args, "hole_metrics", False),
-        trained_subtypes=trained_subtypes)
+        trained_subtypes=calibration['validated_class_ids'])
+    if unified:
+        report['hole_subtype_calibration'] = calibration
+    if samples[0].get('assembly_benchmark_labels') is not None:
+        from .assembly_metrics import assembly_challenge_metrics
+
+        labels = {sample['manifest_part_id']: sample['assembly_benchmark_labels'] for sample in samples}
+        report['assembly_challenges'] = assembly_challenge_metrics(report['per_part'], labels)
     report.update({"split": "test", "external_evaluation": args.external_evaluation,
+        "assembly_scope": assembly_scope, "model_variant": model.variant,
+        "test_step_hashes": sorted(file_sha256(sample["step_path"]) for sample in samples),
         "checkpoint_sha256": file_sha256(args.checkpoint), "source_manifest_digest": actual_digest,
-        "thresholds": checkpoint["thresholds"], "threshold_source": "frozen_validation_selection",
+        "thresholds": thresholds, "threshold_source": "frozen_validation_selection",
         "training_provenance": checkpoint.get("provenance")})
     output = Path(args.output_dir) / "test_report.json"
     save_json(output, report)

@@ -184,3 +184,165 @@ def test_queue_is_loopback_only_and_does_not_expose_local_paths(queue_manifest):
     assert handler.response[0] == 200
     assert handler.response[1]['annotation_queue']['id'] == queue_manifest[0]
     assert handler.engine.kwargs['ground_truth'] is None
+
+
+def test_annotation_review_schema_and_queue_save_round_trip(queue_manifest, monkeypatch):
+    from src.instances import annotation_review
+
+    identifier, _, manifest, document = queue_manifest
+
+    class Handler(web.Handler):
+        engine = FakeEngine()
+        annotation_manifest = manifest
+
+        def _send(self, status, body, content_type=None):
+            self.response = (status, body, content_type)
+
+    monkeypatch.setattr(annotation_review, 'step_face_owners', lambda _path, _count: [0])
+    handler = Handler.__new__(Handler)
+    handler.client_address = ('127.0.0.1', 42424)
+    handler.server = SimpleNamespace(server_address=('127.0.0.1', 8083))
+    handler.headers = {'Host': '127.0.0.1:8083'}
+    handler.path = '/api/annotation-schema'
+    handler.do_GET()
+    assert handler.response[0] == 200 and len(handler.response[1]['hole_subtypes']) == 13
+
+    truth = dict(part_sha256=identifier, semantic_labels=[1], instances=[dict(class_id=1, face_ids=[0])],
+                 thread_truth=[dict(scope='instance', status='coaxial_fastener_clearance', face_ids=[0])],
+                 review_confirmed=True)
+    handler.path = '/api/annotation-queue/save'
+    body = json.dumps({'id': identifier, 'ground_truth': truth, 'revision': None}).encode()
+    handler.headers['Content-Length'] = str(len(body))
+    handler.rfile = io.BytesIO(body)
+    handler.do_POST()
+    assert handler.response[0] == 200 and handler.response[1]['review_confirmed']
+    revision = handler.response[1]['revision']
+    storage = Path(document['selected'][0]['annotation_path'])
+    stored = json.loads(storage.read_text(encoding='utf-8'))
+    assert stored['annotation_status'] == 'human_review_confirmed'
+    assert stored['thread_truth'][0] == dict(scope='instance', status='coaxial_fastener_clearance', face_ids=[0],
+                                             solid_id=0, source='human_draft')
+    handler.rfile = io.BytesIO(body)
+    handler.do_POST()
+    assert handler.response[0] == 409
+    assert hashlib.sha256(storage.read_bytes()).hexdigest() == revision
+
+    handler.path = '/api/annotation-queue/infer'
+    body = json.dumps({'id': identifier}).encode()
+    handler.headers['Content-Length'] = str(len(body))
+    handler.rfile = io.BytesIO(body)
+    handler.do_POST()
+    assert handler.response[0] == 200
+    assert handler.engine.kwargs['ground_truth'] == stored
+    assert handler.response[1]['annotation_queue']['revision'] == revision
+
+
+def test_annotation_preview_reuses_mesh_without_reusing_label_state():
+    step = web.PROJECT_ROOT / 'data' / 'synthetic_steps' / 'part_033.step'
+    payload = step.read_bytes()
+    cache = {}
+    lock = threading.Lock()
+    preview = web.run_upload(None, lock, step.name, payload, preview_only=True, preview_cache=cache)
+    assert preview['annotation_preview'] and not preview['instances']
+    assert not preview['server_preprocessing_cache_hit']
+    assert [face['face_id'] for face in preview['mesh']] == list(range(preview['num_faces']))
+    assert preview['diagnostics']['lazy_face_geometry'] and not preview['diagnostics']['faces']
+    from src.annotation_preview import preview_face_geometry
+    geometry = cache[hashlib.sha256(payload).hexdigest()]
+    assert preview_face_geometry(geometry.parsed, 0)['boundary_wires']
+    truth = dict(semantic_labels=[24] * preview['num_faces'], instances=[], review_confirmed=False)
+    reviewed = web.run_upload(None, lock, step.name, payload, truth, preview_only=True, preview_cache=cache)
+    assert reviewed['server_preprocessing_cache_hit'] and reviewed['mesh'] == preview['mesh']
+    assert reviewed['ground_truth']['semantic_labels'] == truth['semantic_labels']
+    assert 'ground_truth' not in preview and 'errors' not in reviewed
+
+
+def test_preview_disk_cache_survives_restart_and_recovers_from_corruption(tmp_path):
+    from src.annotation_preview import AnnotationPreviewCache
+
+    step = web.PROJECT_ROOT/'data'/'synthetic_steps'/'part_033.step'
+    data = step.read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+
+    def open_preview(draft=None):
+        return web.run_upload(None, threading.Lock(), step.name, data, draft, preview_only=True,
+                              preview_cache={}, preview_disk_cache=AnnotationPreviewCache(tmp_path))
+
+    first = open_preview()
+    assert first['preview_cache_source'] == 'raw'
+    draft = dict(semantic_labels=[24] * first['num_faces'], instances=[], review_confirmed=False)
+    disk = open_preview(draft)
+    assert disk['preview_cache_source'] == 'disk'
+    for key in ('mesh', 'per_face', 'solids', 'diagnostics'):
+        assert disk[key] == first[key]
+    assert disk['ground_truth']['semantic_labels'] == draft['semantic_labels']
+    assert 'ground_truth' not in open_preview()
+
+    path = next(tmp_path.glob(f'*/{sha[:24]}.json.gz'))
+    path.write_bytes(b'broken cache')
+    assert open_preview()['preview_cache_source'] == 'raw'
+    assert open_preview()['preview_cache_source'] == 'disk'
+    collision = sha[:-1] + ('0' if sha[-1] != '0' else '1')
+    assert AnnotationPreviewCache(tmp_path).load(collision) is None
+
+
+def test_annotation_face_geometry_is_lazy_and_checks_canonical_ids(queue_manifest, tmp_path):
+    from src.annotation_preview import AnnotationPreviewCache, prepare_annotation_geometry, preview_face_geometry
+
+    _, step, manifest, document = queue_manifest
+    step.write_bytes((web.PROJECT_ROOT/'data'/'synthetic_steps'/'part_033.step').read_bytes())
+    sha = hashlib.sha256(step.read_bytes()).hexdigest()
+    geometry = prepare_annotation_geometry(step, sha)
+    disk = AnnotationPreviewCache(tmp_path/'previews')
+    disk.store(geometry)
+    document['selected'][0].update(part_sha256=sha, num_faces=len(geometry.owners))
+    manifest.write_text(json.dumps(document), encoding='utf-8')
+
+    class Handler(web.Handler):
+        engine = FakeEngine()
+        annotation_manifest = manifest
+        annotation_preview_cache = {sha: disk.load(sha)}
+
+        def _send(self, status, body, content_type=None):
+            self.response = (status, body)
+
+    handler = Handler.__new__(Handler)
+    handler.client_address = ('127.0.0.1', 42424)
+    handler.server = SimpleNamespace(server_address=('127.0.0.1', 8084))
+    handler.path = '/api/annotation-queue/face-geometry'
+    assert handler.annotation_preview_cache[sha].parsed is None
+    for face_id, status in ((0, 200), (True, 400), (len(geometry.owners), 400)):
+        body = json.dumps({'id': sha, 'face_id': face_id}).encode()
+        handler.headers = {'Host': '127.0.0.1:8084', 'Content-Length': str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        handler.do_POST()
+        assert handler.response[0] == status
+        if status == 200:
+            assert handler.response[1]['face'] == preview_face_geometry(geometry.parsed, face_id)
+            assert handler.annotation_preview_cache[sha].parsed is not None
+
+
+def test_web_rule_cache_is_scoped_by_step_hash():
+    class RuleEngine(FakeEngine):
+        def __init__(self):
+            self.measures = 0
+
+        def prepare_part(self, path, diagnostics):
+            return path.read_bytes()
+
+        def measure_assembly_rules(self, prepared):
+            self.measures += 1
+            return prepared.upper()
+
+        def infer_part(self, path, **kwargs):
+            assert kwargs['measured_rules'] == path.read_bytes().upper()
+            return {'timings': {'rule_measurement_ms': 0}, 'elapsed_ms': 0}
+
+    engine = RuleEngine()
+    cache = {}; rule_cache = {}; lock = threading.Lock()
+    for step_bytes, hit in ((b'one', False), (b'one', True), (b'two', False)):
+        result = web.run_upload(engine, lock, 'fixture.step', step_bytes, preprocessing_cache=cache,
+                                rule_cache=rule_cache)
+        assert result['server_rule_cache_hit'] == hit
+        assert result['server_preprocessing_cache_hit'] == hit
+    assert engine.measures == 2 and len(cache) == len(rule_cache) == 1

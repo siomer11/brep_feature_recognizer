@@ -35,17 +35,22 @@ def hole_crosswalk():
     ]
 
 
-def decode_hole_subtype(outputs, query_id, general_class_id, trained_class_ids, threshold):
+def decode_hole_subtype(outputs, query_id, general_class_id, eligible_class_ids, threshold, *, supervised_class_ids=()):
     result = dict(subtype_id=HOLE_UNCONFIRMED_ID, score=None)
     allowed = compatible_subtypes(general_class_id)
     if not allowed:
         return dict(result, status='incompatible_taxonomy')
     logits = outputs.get('hole_subtype_logits')
-    if logits is None or not trained_class_ids:
+    if logits is None:
         return dict(result, status='no_trained_subtype_head')
+    if not eligible_class_ids:
+        status = 'subtype_calibration_required' if supervised_class_ids else 'no_trained_subtype_head'
+        return dict(result, status=status)
     score, candidate = logits[query_id].softmax(-1).max(-1)
     candidate = int(candidate)
-    if candidate not in trained_class_ids:
+    if candidate in supervised_class_ids and candidate not in eligible_class_ids:
+        return dict(result, status='uncalibrated_subtype')
+    if candidate not in eligible_class_ids:
         return dict(result, status='untrained_subtype')
     result.update(candidate_id=candidate, score=float(score))
     if candidate == HOLE_UNCONFIRMED_ID:

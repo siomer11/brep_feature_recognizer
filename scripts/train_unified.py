@@ -10,6 +10,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+ARMS = {
+    "query": ["--variant", "query"],
+    "query_geometry": ["--variant", "unified", "--no-hole-subtypes"],
+    "query_geometry_subtypes": ["--variant", "unified"],
+}
 
 
 def prepare_synthetic(source, destination, seed):
@@ -101,37 +106,135 @@ def prepare_synthetic(source, destination, seed):
     return destination / "manifest.json"
 
 
+def freeze_comparison(root, runs, manifest, supplement):
+    import torch
+    from src.instances.data import file_sha256
+    from src.instances.training import manifest_digest, read_manifest, save_json
+
+    documents = {'primary': read_manifest(manifest)}
+    if supplement:
+        documents['synthetic'] = read_manifest(supplement)
+    domains = {}
+    for domain, document in documents.items():
+        path = manifest if domain == 'primary' else supplement
+        domains[domain] = dict(digest=manifest_digest(path), source=document.get('source'),
+                               parts={key: len(document['splits'].get(key, [])) for key in ('train', 'val', 'test')})
+    selection = {'domains': domains, 'selection_split': 'val', 'checkpoints': {}}
+    primary = domains['primary']['digest']
+    secondary = domains.get('synthetic', {}).get('digest')
+    for name, run in runs.items():
+        checkpoint = root / name / 'best.pt'
+        config = json.loads((checkpoint.parent/'run_config.json').read_text(encoding='utf-8'))
+        history = json.loads((checkpoint.parent/'history.json').read_text(encoding='utf-8'))
+        if any(config.get(key) != getattr(run, key) for key in ('variant', 'seed', 'assembly_scope', 'compact', 'epochs',
+                                                                'no_hole_subtypes', 'label_fraction')) or len(history) != run.epochs:
+            raise ValueError(f'{name} does not match the requested training budget or configuration')
+        state = torch.load(checkpoint, map_location='cpu', weights_only=False)
+        provenance = state['provenance']
+        validation = json.loads((checkpoint.parent/'best_val_report.json').read_text(encoding='utf-8'))
+        if (provenance.get('source_manifest_digest') != primary or provenance.get('test_accessed') is not False
+                or provenance.get('subtype_supplement', {}).get('manifest_digest') != secondary
+                or provenance.get('seed') != run.seed or state.get('assembly_scope') != run.assembly_scope
+                or state['model_config']['variant'] != run.variant
+                or validation.get('checkpoint_epoch') != state['epoch']):
+            raise ValueError(f'{name} has incompatible checkpoint provenance')
+        selection['checkpoints'][name] = dict(sha256=file_sha256(checkpoint), thresholds=state['thresholds'],
+                                               epoch=state['epoch'], validation_pq=validation['instances']['pq'])
+    frozen_path = root/'selection.json'
+    if frozen_path.exists():
+        if json.loads(frozen_path.read_text(encoding='utf-8')) != selection:
+            raise ValueError('Existing frozen selection differs from current manifests or checkpoints')
+    else:
+        save_json(frozen_path, selection)
+    return selection
+
+
+def evaluate_comparison_domain(runs, selection, root, domain, manifest):
+    from src.instances.data import file_sha256
+    from src.instances.training import evaluate_test_from_manifest, read_manifest
+
+    result = {}
+    expected_hashes = [row.get('step_sha256') for row in read_manifest(manifest)['splits']['test']]
+    for name, arguments in runs.items():
+        args = argparse.Namespace(**vars(arguments))
+        args.checkpoint = str(root / name / 'best.pt')
+        args.manifest = manifest
+        args.output_dir = str(root / name if domain == 'primary' else root / name / 'synthetic_locked')
+        args.external_evaluation = domain == 'synthetic'
+        path = Path(args.output_dir) / 'test_report.json'
+        frozen = selection['checkpoints'][name]
+        if file_sha256(args.checkpoint) != frozen['sha256']:
+            raise ValueError(f'{name} changed after validation selection')
+        if not path.exists():
+            evaluate_test_from_manifest(args)
+        report = json.loads(path.read_text(encoding='utf-8'))
+        if (report['checkpoint_sha256'] != frozen['sha256'] or report['thresholds'] != frozen['thresholds']
+                or report['source_manifest_digest'] != selection['domains'][domain]['digest']
+                or report['external_evaluation'] != args.external_evaluation
+                or report['instances']['num_parts'] != len(expected_hashes)
+                or (all(expected_hashes) and report['test_step_hashes'] != sorted(expected_hashes))):
+            raise ValueError(f'{path} differs from the frozen validation selection')
+        holes = report['holes']
+        result[name] = dict(pq=report['instances']['pq'], hole_f1_50=holes['instances']['f1_50'],
+                            hole_subtype_macro_f1=holes['subtypes']['macro_f1'], subtype_metrics=holes['subtypes'],
+                            merge_count=holes['instances']['merge_count'], split_count=holes['instances']['split_count'],
+                            examples=holes['examples'], thresholds=report['thresholds'],
+                            assembly_challenges=report.get('assembly_challenges'), report=str(path.resolve()))
+    return result
+
+
+def engineering_recommendation(selection, primary, synthetic):
+    baseline, candidate = 'query', 'query_geometry_subtypes'
+    official = selection['domains']['primary']
+    if (official['source'] != 'official_MFInstSeg' or official['parts'] != {'train': 3000, 'val': 500, 'test': 1000}
+            or not synthetic or not synthetic[candidate].get('assembly_challenges')):
+        return {'status': 'unverified', 'reason': 'Full official and independent CAD assembly tests are required'}
+    delta_pq = primary[candidate]['pq'] - primary[baseline]['pq']
+    delta_holes = synthetic[candidate]['hole_f1_50'] - synthetic[baseline]['hole_f1_50']
+    if delta_pq >= -.01 - 1e-12 and delta_holes > 0:
+        status = 'recommended'
+    else:
+        status = 'criteria_not_met'
+    return dict(status=status, candidate=candidate, official_pq_delta=delta_pq, assembly_hole_f1_delta=delta_holes,
+                industrial_release='unverified')
+
+
 def compare(args, manifest):
     from scripts.train_instances import build_parser
-    from src.instances.training import evaluate_test_from_manifest, save_json, train_from_manifest
+    from src.instances.training import save_json, train_from_manifest
 
     root = Path(args.output_dir)
     baseline_args = ["--manifest", str(manifest), "--device", args.device, "--seed", str(args.seed),
-                     "--epochs", str(args.epochs), "--cache-dir", str(root / "cache"), "--hole-metrics"]
+                     "--epochs", str(args.epochs), "--cache-dir", str(args.cache_dir or root / "cache"),
+                     "--hole-metrics", "--assembly-scope", args.assembly_scope,
+                     "--label-fraction", str(args.label_fraction)]
+    if args.subtype_supplement_manifest:
+        baseline_args += ["--subtype-supplement-manifest", args.subtype_supplement_manifest]
     if args.compact:
-        baseline_args += ["--compact", "--num-queries", "8", "--lr", ".001", "--backbone-lr", ".0003"]
-    arms = {
-        "query": ["--variant", "query"],
-        "query_geometry": ["--variant", "unified", "--no-hole-subtypes"],
-        "query_geometry_subtypes": ["--variant", "unified"],
-    }
+        baseline_args += ["--compact", "--lr", ".001", "--backbone-lr", ".0003"]
+    if args.num_queries is not None or args.compact:
+        baseline_args += ["--num-queries", str(args.num_queries if args.num_queries is not None else 8)]
     runs = {}
-    for name, flags in arms.items():
+    if (root/'selection.json').exists() and not args.evaluate_frozen:
+        raise ValueError('This output directory already has a frozen selection; use --evaluate-frozen or a new directory')
+    for name, flags in ARMS.items():
         arguments = build_parser().parse_args(baseline_args + flags + ["--output-dir", str(root / name)])
-        runs[name] = (arguments, train_from_manifest(arguments))
-    result = {}
-    for name, (arguments, trained) in runs.items():
-        arguments.checkpoint = trained["checkpoint"]
-        summary = evaluate_test_from_manifest(arguments)
-        report = json.loads(Path(summary["report"]).read_text(encoding="utf-8"))
-        holes = report["holes"]
-        result[name] = dict(pq=report["instances"]["pq"], hole_f1_50=holes["instances"]["f1_50"],
-                            hole_subtype_macro_f1=holes["subtypes"]["macro_f1"],
-                            subtype_metrics=holes["subtypes"], examples=holes["examples"],
-                            thresholds=report["thresholds"], report=str(Path(summary["report"]).resolve()))
+        runs[name] = arguments
+        if not args.evaluate_frozen:
+            train_from_manifest(arguments)
+    selection = freeze_comparison(root, runs, manifest, args.subtype_supplement_manifest)
+    if args.validation_only:
+        return
+    primary = evaluate_comparison_domain(runs, selection, root, 'primary', manifest)
+    synthetic = None
+    if args.subtype_supplement_manifest:
+        synthetic = evaluate_comparison_domain(runs, selection, root, 'synthetic', args.subtype_supplement_manifest)
     save_json(root / "comparison.json", dict(
         manifest=str(Path(manifest).resolve()), seed=args.seed, epochs=args.epochs, compact=args.compact,
-        split="test", ablations=result,
+        label_fraction=args.label_fraction, subtype_supplement_manifest=args.subtype_supplement_manifest,
+        split="test", assembly_scope=args.assembly_scope, ablations=primary, synthetic_assembly_ablations=synthetic,
+        selection=str((root/'selection.json').resolve()),
+        engineering_recommendation=engineering_recommendation(selection, primary, synthetic),
     ))
 
 
@@ -140,13 +243,25 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--manifest")
     source.add_argument("--synthetic-manifest", help="Generator manifest alongside its STEP files")
+    parser.add_argument("--subtype-supplement-manifest",
+                        help="Use the same separately audited training supplement in all three arms")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--epochs", type=int, default=16)
     parser.add_argument("--compact", action="store_true")
-    parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--assembly-scope", choices=("whole", "solid"), default="whole")
+    parser.add_argument("--num-queries", type=int, help="Minimum query budget before capacity preflight")
+    parser.add_argument("--label-fraction", type=float, default=1.0,
+                        help="Seeded nested training subset, applied separately to each source")
+    parser.add_argument("--cache-dir", help="Reuse preprocessed samples across seeds")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--validation-only", action="store_true", help="Train and freeze checkpoints without opening test")
+    mode.add_argument("--evaluate-frozen", action="store_true", help="Run separate locked tests from existing validation-selected checkpoints")
+    mode.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
+    if args.evaluate_frozen and (not args.manifest or not (Path(args.output_dir)/'selection.json').is_file()):
+        parser.error("--evaluate-frozen requires the original --manifest and an existing selection.json")
     manifest = args.manifest or prepare_synthetic(args.synthetic_manifest, args.output_dir, args.seed)
     if args.prepare_only:
         print(manifest)

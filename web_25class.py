@@ -9,6 +9,8 @@ import mimetypes
 import sys
 import tempfile
 import threading
+from dataclasses import replace
+from time import perf_counter
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -77,47 +79,126 @@ def static_path(request_path: str) -> Path:
 
 
 def run_upload(engine: Any, lock: threading.Lock, filename: str, payload: bytes,
-               ground_truth: dict | None = None) -> dict:
+               ground_truth: dict | None = None, *, preprocessing_cache=None,
+               preview_only=False, preview_cache=None, preview_disk_cache=None, rule_cache=None) -> dict:
     """Serialize OCC/GPU inference and clean temporary upload files."""
+    start = perf_counter()
     upload_root = PROJECT_ROOT / "outputs" / "web_uploads"
     upload_root.mkdir(parents=True, exist_ok=True)
+    sha = hashlib.sha256(payload).hexdigest()
     with tempfile.TemporaryDirectory(prefix="part-", dir=upload_root) as temp_dir:
         step_path = Path(temp_dir) / "upload.step"
         step_path.write_bytes(payload)
         with lock:
-            result = engine.infer_part(step_path, diagnostics=True, include_mesh=True,
-                                       ground_truth=ground_truth)
+            if preview_only:
+                from src.annotation_preview import annotation_preview, prepare_annotation_geometry
+
+                geometry = preview_cache.get(sha) if preview_cache is not None else None
+                cache_source = 'memory' if geometry is not None else 'raw'
+                if geometry is None and preview_disk_cache is not None:
+                    geometry = preview_disk_cache.load(sha)
+                    if geometry is not None:
+                        cache_source = 'disk'
+                if geometry is None:
+                    geometry = prepare_annotation_geometry(step_path, sha)
+                    if preview_disk_cache is not None:
+                        preview_disk_cache.store(geometry)
+                if preview_cache is not None and cache_source != 'memory':
+                    preview_cache.clear()
+                    preview_cache[sha] = geometry
+                result = annotation_preview(geometry, ground_truth, cache_source=cache_source)
+            else:
+                extra = {}
+                cache_hit = False
+                rule_cache_hit = False
+                measure_ms = 0.
+                if preprocessing_cache is not None:
+                    cache_hit = sha in preprocessing_cache
+                    if not cache_hit:
+                        prepared = engine.prepare_part(step_path, diagnostics=True)
+                        preprocessing_cache.clear()
+                        preprocessing_cache[sha] = prepared
+                    extra["prepared"] = preprocessing_cache[sha]
+                    if rule_cache is not None:
+                        rule_cache_hit = sha in rule_cache
+                        if not rule_cache_hit:
+                            measure_start = perf_counter()
+                            observed = engine.measure_assembly_rules(extra['prepared'])
+                            measure_ms = (perf_counter()-measure_start)*1000
+                            rule_cache.clear()
+                            rule_cache[sha] = observed
+                        extra['measured_rules'] = rule_cache[sha]
+                result = engine.infer_part(step_path, diagnostics=True, include_mesh=True,
+                                           ground_truth=ground_truth, **extra)
+                if preprocessing_cache is not None:
+                    result["server_preprocessing_cache_hit"] = cache_hit
+                if rule_cache is not None and preprocessing_cache is not None:
+                    result['server_rule_cache_hit'] = rule_cache_hit
+                    result['timings']['rule_measurement_ms'] += measure_ms
+                    result['elapsed_ms'] += measure_ms
+                    result['inference_time_ms'] = round(result['elapsed_ms'], 2)
     result["part"] = filename
-    result.setdefault("provenance", {})["part_sha256"] = hashlib.sha256(payload).hexdigest()
+    result["server_processing_ms"] = (perf_counter() - start) * 1000
+    result.setdefault("provenance", {})["part_sha256"] = sha
     return result
 
 
-def annotation_candidates() -> list[dict]:
-    """Only the fixed, reviewed intake manifest can expose local STEP files."""
-    if not INDUSTRIAL_MANIFEST.is_file():
-        return []
-    manifest = json.loads(INDUSTRIAL_MANIFEST.read_text(encoding="utf-8-sig"))
-    source_roots = [Path(p).resolve() for p in manifest["sources"]]
+def annotation_intake(manifest_path):
+    path = Path(manifest_path).resolve() if manifest_path else INDUSTRIAL_MANIFEST
+    annotation_root = path.parent / 'annotations' if manifest_path else ANNOTATION_ROOT.resolve()
+    if not path.is_file():
+        return [], [], annotation_root
+    manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+    return manifest.get("selected", []), [Path(p).resolve() for p in manifest["sources"]], annotation_root
+
+
+def resolve_annotation_entry(entry, source_roots, annotation_root):
+    source_path = Path(entry["path"]).resolve()
+    annotation_path = Path(entry["annotation_path"]).resolve()
+    if (source_path.suffix.lower() not in (".step", ".stp")
+            or not any(source_path.is_relative_to(root) for root in source_roots)
+            or not annotation_path.is_relative_to(annotation_root)):
+        raise ValueError("标注清单含有不在允许目录内的路径")
+    return {**entry, "id": entry["part_sha256"], "path": source_path, "annotation_path": annotation_path}
+
+
+def annotation_snapshot(path):
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return None, None
+    draft = json.loads(content.decode('utf-8-sig'))
+    if not isinstance(draft, dict):
+        raise ValueError('队列草稿须为 JSON 对象')
+    return draft, hashlib.sha256(content).hexdigest()
+
+
+def annotation_candidates(manifest_path=None) -> list[dict]:
+    """Only the fixed intake manifest can expose local STEP files."""
+    entries, source_roots, annotation_root = annotation_intake(manifest_path)
     candidates = []
-    for entry in manifest.get("selected", []):
-        source_path = Path(entry["path"]).resolve()
-        annotation_path = Path(entry["annotation_path"]).resolve()
-        if (source_path.suffix.lower() not in (".step", ".stp")
-                or not any(source_path.is_relative_to(root) for root in source_roots)
-                or not annotation_path.is_relative_to(ANNOTATION_ROOT.resolve())):
-            raise ValueError("标注清单含有不在允许目录内的路径")
-        draft = json.loads(annotation_path.read_text(encoding="utf-8-sig")) if annotation_path.is_file() else {}
+    for entry in entries:
+        item = resolve_annotation_entry(entry, source_roots, annotation_root)
+        draft = annotation_snapshot(item["annotation_path"])[0] or {}
         annotated_faces = sum(label is not None and label >= 0 for label in draft.get("semantic_labels", []))
-        candidates.append({**entry, "id": entry["part_sha256"], "annotated_faces": annotated_faces,
+        sources = draft.get("provisional_face_sources", {})
+        if not isinstance(sources, dict) or any(not isinstance(ids, list) for ids in sources.values()):
+            raise ValueError('队列草稿中的试标来源无效')
+        candidates.append({**item, "annotated_faces": annotated_faces,
                            "saved": bool(annotated_faces or draft.get("ignored_face_ids")),
-                           "path": source_path, "annotation_path": annotation_path})
+                           "review_confirmed": draft.get("review_confirmed") is True,
+                           "provisional_faces": sum(len(ids) for ids in sources.values()),
+                           "background_placeholders": len(sources.get("background_placeholder", []))
+                           + len(sources.get("invalid_topology_placeholder", []))})
     return candidates
 
 
-def annotation_candidate(identifier: str) -> dict:
-    candidate = next((entry for entry in annotation_candidates() if entry["id"] == identifier), None)
-    if candidate is None:
+def annotation_candidate(identifier: str, manifest_path=None) -> dict:
+    entries, source_roots, annotation_root = annotation_intake(manifest_path)
+    entry = next((item for item in entries if item["part_sha256"] == identifier), None)
+    if entry is None:
         raise ValueError("零件不在固定的人工标注队列中")
+    candidate = resolve_annotation_entry(entry, source_roots, annotation_root)
     payload = candidate["path"].read_bytes()
     if hashlib.sha256(payload).hexdigest() != candidate["part_sha256"]:
         raise ValueError("STEP 文件已改变，请重新清点；旧标注不能用于重导出文件")
@@ -127,6 +208,12 @@ def annotation_candidate(identifier: str) -> dict:
 class Handler(BaseHTTPRequestHandler):
     engine: Any = None
     inference_lock = threading.Lock()
+    preprocessing_cache = None
+    rule_cache = None
+    annotation_manifest = None
+    annotation_preview_default = False
+    annotation_preview_cache = None
+    annotation_preview_disk_cache = None
 
     def log_message(self, *_args):
         pass
@@ -147,7 +234,9 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _send(self, status: int, body: bytes | str | dict, content_type: str | None = None):
+        start = None
         if isinstance(body, dict):
+            start = perf_counter()
             body = json.dumps(body, ensure_ascii=False, allow_nan=False)
             content_type = "application/json; charset=utf-8"
         if isinstance(body, str):
@@ -157,6 +246,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-cache")
+        if start is not None:
+            serialize_ms = (perf_counter() - start) * 1000
+            self.send_header("Server-Timing", f"serialize;dur={serialize_ms:.2f}")
         self.end_headers()
         self.wfile.write(body)
 
@@ -171,6 +263,7 @@ class Handler(BaseHTTPRequestHandler):
                 "val_f1": self.engine.val_f1,
                 "device": str(self.engine.device),
                 "model_variant": self.engine.model_variant,
+                "annotation_preview_default": self.annotation_preview_default,
                 "taxonomy": self.engine.taxonomy if hole_mode else json.loads(
                     (WEB_ROOT / "taxonomy.json").read_text(encoding="utf-8-sig")),
                 "methods": self.engine.methods if hole_mode else [],
@@ -178,8 +271,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.engine.model_variant == "unified":
                 metadata.update(hole_subtypes=self.engine.hole_subtypes,
                                 hole_crosswalk=self.engine.hole_crosswalk,
-                                capabilities=self.engine.unified_capabilities)
+                                capabilities=self.engine.unified_capabilities,
+                                assembly_scope=getattr(self.engine, "assembly_scope", "whole"),
+                                direct_local_graph=getattr(self.engine, "direct_local_graph", False),
+                                fast_face_preprocessing=getattr(self.engine, "fast_face_preprocessing", False))
             self._send(200, metadata)
+        elif path == "/api/annotation-schema":
+            if self._local_queue_access():
+                from src.instances.annotation_review import review_schema
+                self._send(200, review_schema())
         elif path == "/api/annotation-queue":
             if not self._local_queue_access():
                 return
@@ -188,7 +288,11 @@ class Handler(BaseHTTPRequestHandler):
                     "id": item["id"], "source": item["source"], "filename": item["filename"],
                     "num_faces": item["num_faces"], "split": item["annotation_split"],
                     "saved": item["saved"], "annotated_faces": item["annotated_faces"],
-                } for item in annotation_candidates()]})
+                    "review_confirmed": item["review_confirmed"],
+                    "provisional_faces": item["provisional_faces"],
+                    "background_placeholders": item["background_placeholders"],
+                    "selection_reason": item.get("selection_reason"),
+                } for item in annotation_candidates(self.annotation_manifest)]})
             except (ValueError, OSError) as exc:
                 self._send(400, {"error": str(exc)})
         elif path.startswith("/static/"):
@@ -205,7 +309,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        queue_route = path in ("/api/annotation-queue/infer", "/api/annotation-queue/save")
+        queue_route = path in ("/api/annotation-queue/infer", "/api/annotation-queue/save",
+                               "/api/annotation-queue/face-geometry")
         if path != "/api/infer" and not queue_route:
             self._send(404, {"error": "not found"})
             return
@@ -223,7 +328,30 @@ class Handler(BaseHTTPRequestHandler):
                 request = json.loads(body.decode("utf-8"))
                 if not isinstance(request, dict):
                     raise ValueError("请求必须为 JSON 对象")
-                item = annotation_candidate(request.get("id"))
+                item = annotation_candidate(request.get("id"), self.annotation_manifest)
+                if path.endswith('/face-geometry'):
+                    from src.annotation_preview import preview_face_geometry
+
+                    face_id = request.get('face_id')
+                    if type(face_id) is not int or not 0 <= face_id < item['num_faces']:
+                        raise ValueError('面 ID 不属于当前 STEP')
+                    with self.inference_lock:
+                        cache = self.annotation_preview_cache
+                        prepared = cache.get(item['id']) if cache is not None else None
+                        if prepared is None or prepared.parsed is None:
+                            from src.parsing.step_parser import STEPParser
+
+                            with tempfile.TemporaryDirectory(prefix='brep-face-') as directory:
+                                step = Path(directory)/'part.step'
+                                step.write_bytes(item['payload'])
+                                parsed = STEPParser(heal_topology=False).parse(step)
+                            if prepared is not None:
+                                cache[item['id']] = replace(prepared, parsed=parsed)
+                        else:
+                            parsed = prepared.parsed
+                        face = preview_face_geometry(parsed, face_id)
+                    self._send(200, {'face': face})
+                    return
                 truth = request.get("ground_truth")
                 if truth is not None and not isinstance(truth, dict):
                     raise ValueError("标注必须为 JSON 对象")
@@ -231,30 +359,67 @@ class Handler(BaseHTTPRequestHandler):
                     if truth is None:
                         raise ValueError("缺少标注内容")
                     from src.inference import normalize_ground_truth
-                    checked = normalize_ground_truth(truth, item["num_faces"], item["part_sha256"])
-                    truth.update(part_sha256=item["part_sha256"], part=item["filename"],
-                                 num_faces=item["num_faces"], annotation_complete=checked["complete"],
-                                 annotation_status="human_draft_requires_review",
-                                 family_id=item.get("family_id"),
-                                 family_review_required=item.get("family_review_required", True))
+                    from src.instances.annotation_review import preserve_provisional_sources, step_face_owners
+                    if truth.get("part_sha256") != item["part_sha256"]:
+                        raise ValueError("标注须绑定该 STEP 的 SHA256")
                     destination = item["annotation_path"]
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     with self.inference_lock:
+                        previous, revision = annotation_snapshot(destination)
+                        if "revision" in request and request["revision"] != revision:
+                            self._send(409, {"error": "此草稿已被另一个窗口或批处理更新，请保留当前编辑并重新载入。"})
+                            return
+                        truth = preserve_provisional_sources(previous or {}, truth,
+                                                             request.get('reviewed_provisional_face_ids', []))
+                        owners = None
+                        if truth.get("review_confirmed") is True or any(truth.get(field) for field in (
+                            "hole_subtypes", "thread_truth", "confirmed_exterior_fastener_face_ids"
+                        )):
+                            cache = self.annotation_preview_cache
+                            cached = cache.get(item["id"]) if cache is not None else None
+                            owners = cached.owners if cached is not None else step_face_owners(item["path"], item["num_faces"])
+                        checked = normalize_ground_truth(truth, item["num_faces"], item["part_sha256"], owners)
+                        confirmed = checked["review_confirmed"]
+                        truth.update(checked, part=item["filename"], num_faces=item["num_faces"],
+                                     annotation_complete=checked["complete"],
+                                     annotation_status="human_review_confirmed" if confirmed else "human_draft_requires_review",
+                                     family_id=item.get("family_id"),
+                                     family_review_required=item.get("family_review_required", True))
+                        if previous and "assistant_visual_review" in previous:
+                            truth["assistant_visual_review"] = previous["assistant_visual_review"]
                         temporary = destination.with_suffix(".json.tmp")
-                        temporary.write_text(json.dumps(truth, ensure_ascii=False, indent=2), encoding="utf-8")
-                        temporary.replace(destination)
+                        data = json.dumps(truth, ensure_ascii=False, indent=2).encode('utf-8')
+                        if annotation_snapshot(destination)[1] != revision:
+                            self._send(409, {"error": "草稿在保存期间被更新，请重新载入后合并更改。"})
+                            return
+                        try:
+                            temporary.write_bytes(data)
+                            temporary.replace(destination)
+                        finally:
+                            temporary.unlink(missing_ok=True)
+                        revision = hashlib.sha256(data).hexdigest()
                     self._send(200, {"saved": True, "filename": destination.name,
-                                     "complete": checked["complete"]})
+                                     "complete": checked["complete"], "review_confirmed": confirmed,
+                                     "revision": revision,
+                                     "provisional_face_sources": checked.get('provisional_face_sources', {})})
                 else:
-                    if truth is None and item["annotation_path"].is_file():
-                        truth = json.loads(item["annotation_path"].read_text(encoding="utf-8-sig"))
-                    result = run_upload(self.engine, self.inference_lock, item["filename"], item["payload"], truth)
+                    saved, revision = annotation_snapshot(item["annotation_path"])
+                    if truth is None:
+                        truth = saved
+                    preview = request.get("preview_only", self.annotation_preview_default)
+                    if type(preview) is not bool:
+                        raise ValueError("preview_only 必须为布尔值")
+                    result = run_upload(self.engine, self.inference_lock, item["filename"], item["payload"], truth,
+                                        preprocessing_cache=self.preprocessing_cache, preview_only=preview,
+                                        preview_cache=self.annotation_preview_cache,
+                                        preview_disk_cache=self.annotation_preview_disk_cache, rule_cache=self.rule_cache)
                     result["annotation_queue"] = {"id": item["id"], "source": item["source"],
-                                                  "split": item["annotation_split"]}
+                                                  "split": item["annotation_split"], "revision": revision}
                     self._send(200, result)
                 return
             filename, payload, truth = parse_upload(body, self.headers.get("Content-Type", ""))
-            self._send(200, run_upload(self.engine, self.inference_lock, filename, payload, truth))
+            self._send(200, run_upload(self.engine, self.inference_lock, filename, payload, truth,
+                                       preprocessing_cache=self.preprocessing_cache, rule_cache=self.rule_cache))
         except (ValueError, UnicodeError) as exc:
             self._send(400, {"error": str(exc)})
         except Exception as exc:
@@ -269,13 +434,39 @@ def main():
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--ckpt")
     parser.add_argument("--model-variant", choices=("auto", "semantic", "boundary", "query", "hole", "unified"), default="auto")
+    parser.add_argument("--assembly-scope", choices=("whole", "solid"), default="whole")
+    parser.add_argument("--direct-local-graph", action="store_true",
+                        help="Build only the AAGs needed by solid scope")
+    parser.add_argument("--fast-face-preprocessing", action="store_true",
+                        help="Use conservative FoV ray bounds in solid scope")
+    parser.add_argument("--cache-preprocessing", action="store_true",
+                        help="Keep the last unified STEP preparation in this service process")
     parser.add_argument("--device", default=None)
+    parser.add_argument("--annotation-manifest", type=Path, help="Local reviewed-source annotation intake manifest")
+    parser.add_argument("--annotation-preview", action="store_true", help="Open queue drafts without running model inference")
+    parser.add_argument("--annotation-geometry-cache", type=Path, help="Persist queue preview meshes by STEP digest")
     args = parser.parse_args()
     if args.model_variant == "unified" and not args.ckpt:
         parser.error("unified requires --ckpt with a unified checkpoint or a query checkpoint")
+    if (args.direct_local_graph or args.fast_face_preprocessing) and args.assembly_scope != "solid":
+        parser.error("--direct-local-graph and --fast-face-preprocessing require --assembly-scope solid")
     from src.inference import create_inference_engine
     checkpoint = Path(args.ckpt or "checkpoints/mfcadpp_full3000_best.pt")
-    Handler.engine = create_inference_engine(PROJECT_ROOT / checkpoint, args.device, args.model_variant)
+    Handler.engine = create_inference_engine(PROJECT_ROOT / checkpoint, args.device, args.model_variant,
+                                             assembly_scope=args.assembly_scope,
+                                             direct_local_graph=args.direct_local_graph,
+                                             fast_face_preprocessing=args.fast_face_preprocessing)
+    if args.cache_preprocessing and Handler.engine.model_variant != "unified":
+        parser.error("--cache-preprocessing requires unified recognition")
+    Handler.preprocessing_cache = {} if args.cache_preprocessing else None
+    Handler.rule_cache = {} if args.cache_preprocessing else None
+    Handler.annotation_manifest = args.annotation_manifest
+    Handler.annotation_preview_default = args.annotation_preview
+    Handler.annotation_preview_cache = {}
+    if args.annotation_geometry_cache is not None:
+        from src.annotation_preview import AnnotationPreviewCache
+
+        Handler.annotation_preview_disk_cache = AnnotationPreviewCache(args.annotation_geometry_cache)
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[LIVE] http://{args.host}:{args.port} · {Handler.engine.model_variant} · {Handler.engine.ckpt_name}")
     try:

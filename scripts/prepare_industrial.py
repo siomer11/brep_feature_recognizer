@@ -133,6 +133,97 @@ def select_candidates(records, dev_count=10, test_count=20, seed=42):
     return selected
 
 
+def prepare_difficult_cases(intake_path, output):
+    intake_path, output = Path(intake_path), Path(output).resolve()
+    if output == intake_path.resolve().parent:
+        raise ValueError('Use a separate output directory for difficult development cases')
+    intake = json.loads(intake_path.read_text(encoding='utf-8-sig'))
+    valid = [r for r in intake['records'] if r.get('shape_valid') and not r.get('duplicate_of')]
+    reserves = {r['family_id']: r['annotation_split'] for r in intake['selected']}
+    locked = [r for r in intake['selected'] if r['annotation_split'] == 'test']
+    selected, used = [], set()
+
+    def select(record, reason):
+        family = record['family_id']
+        if family in used:
+            raise ValueError(f'Overlapping difficult-case family: {family}')
+        if file_hash(record['path']) != record['part_sha256']:
+            raise ValueError(f"STEP changed since inventory: {record['filename']}")
+        used.add(family)
+        selected.append(dict(record, annotation_split='dev', family_reserved_split='dev',
+                             family_review_required=True, selection_reason=reason))
+
+    for filename in ('71.step', '54.step', '364.step'):
+        matches = [r for r in valid if r['source'].casefold() == 'hole' and r['filename'].lower() == filename]
+        if len(matches) != 1:
+            raise ValueError(f'Expected one valid Hole/{filename} in inventory')
+        select(matches[0], 'previously_debugged_regression')
+
+    def surfaces(record, type_id):
+        return record.get('surface_types', {}).get(type_id, 0)
+
+    # Prefer established development cases when a proxy can be satisfied there.
+    # Surface counts indicate review priorities, not predicted instance labels.
+    proxies = (
+        ('assembly_candidate', lambda r: r.get('num_solids', 0) > 1,
+         lambda r: (r['num_solids'], r['num_faces'])),
+        ('mixed_cylindrical_conical_candidate', lambda r: surfaces(r, '1') and surfaces(r, '2'),
+         lambda r: (surfaces(r, '2'), surfaces(r, '1'))),
+        ('cylindrical_detail_candidate', lambda r: surfaces(r, '1') > 0,
+         lambda r: (surfaces(r, '1'), r['num_faces'])),
+    )
+    for reason, eligible, rank in proxies:
+        candidates = [r for r in valid if r['family_id'] not in used
+                      and reserves.get(r['family_id']) != 'test' and eligible(r)]
+        if not candidates:
+            raise ValueError(f'No independently reserved candidate for {reason}')
+        best = min(candidates, key=lambda r: (reserves.get(r['family_id']) != 'dev',
+                                              *(-value for value in rank(r)), r['path']))
+        select(best, reason)
+
+    # Audit original reservations and propose replacement families if needed.
+    # Proposals remain outside the original benchmark manifest and holdout.
+    conflicts = [r for r in locked if r['family_id'] in used]
+    replacements = []
+    free = [r for r in valid if r['family_id'] not in used and r['family_id'] not in reserves]
+    for record in sorted(free, key=lambda r: (r['source'], r['num_faces'], r['path'])):
+        if len(replacements) == len(conflicts):
+            break
+        if all(r['family_id'] != record['family_id'] for r in replacements):
+            replacements.append(record)
+
+    annotation_dir = output / 'annotations'
+    annotation_dir.mkdir(parents=True, exist_ok=True)
+    for record in selected:
+        destination = annotation_dir / f"{record['source']}_{Path(record['filename']).stem}.json"
+        previous = Path(record['annotation_path']) if record.get('annotation_path') else None
+        if not destination.exists():
+            empty = dict(schema_version='brep-instance-annotation-v1', part_sha256=record['part_sha256'],
+                         part=record['filename'], num_faces=record['num_faces'],
+                         semantic_labels=[None] * record['num_faces'], instances=[], ignored_face_ids=[],
+                         unlabeled_face_ids=list(range(record['num_faces'])), annotation_complete=False,
+                         review_confirmed=False, family_id=record['family_id'], family_review_required=True)
+            if previous is not None and previous.is_file():
+                old = json.loads(previous.read_text(encoding='utf-8-sig'))
+                if old.get('part_sha256') != record['part_sha256']:
+                    raise ValueError(f"Previous annotation SHA256 mismatch: {record['filename']}")
+                empty = old
+            try:
+                with destination.open('x', encoding='utf-8') as stream:
+                    json.dump(empty, stream, ensure_ascii=False, indent=2)
+            except FileExistsError:
+                pass  # A concurrent reviewer created the draft.
+        record['annotation_path'] = str(destination)
+
+    result = dict(schema_version=1, sources=intake['sources'], source_manifest=str(intake_path.resolve()),
+                  status='development_candidates_require_manual_family_and_instance_review',
+                  selected_counts={'dev': len(selected)}, selected=selected,
+                  locked_family_audit=dict(original_rows=len(locked), conflicts=conflicts,
+                                           replacement_proposals=replacements))
+    (output / 'manifest.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+    return result
+
+
 def prepare(sources, output, parse=True, seed=42):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -191,9 +282,20 @@ def prepare(sources, output, parse=True, seed=42):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--sources', nargs='+', required=True)
-    parser.add_argument('--output', default=str(ROOT / 'outputs/industrial'))
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--sources', nargs='+')
+    source.add_argument('--difficult-from', type=Path, help='Use an existing parsed inventory for six development cases')
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--inventory-only', action='store_true')
     parser.add_argument('--seed', type=int, default=42)
     args = parser.parse_args()
-    prepare(args.sources, args.output, not args.inventory_only, args.seed)
+    if args.difficult_from:
+        if args.inventory_only:
+            parser.error('--inventory-only requires --sources')
+        output = args.output or ROOT / 'outputs/industrial_difficult'
+        result = prepare_difficult_cases(args.difficult_from, output)
+        print(json.dumps({'selected_counts': result['selected_counts'],
+                          'locked_conflicts': len(result['locked_family_audit']['conflicts']),
+                          'manifest': str(output / 'manifest.json')}, ensure_ascii=False))
+    else:
+        prepare(args.sources, args.output or ROOT / 'outputs/industrial', not args.inventory_only, args.seed)

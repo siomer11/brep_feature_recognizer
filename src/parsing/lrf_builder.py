@@ -51,11 +51,14 @@ class AxisStabilizedLRFBuilder:
         self.neighbor_anchor_threshold = neighbor_anchor_threshold
 
     def build_all(self, parsed: ParsedBRepModel) -> List[FaceLRFData]:
+        return self.build_faces(parsed, range(parsed.num_faces))
+
+    def build_faces(self, parsed: ParsedBRepModel, face_ids) -> List[FaceLRFData]:
         """为模型的所有面片构建确定性 SO(3) 等变局部参考坐标系."""
         lrf_list: List[FaceLRFData] = []
         scale = max(parsed.characteristic_scale, 1e-6)
 
-        for i in range(parsed.num_faces):
+        for i in face_ids:
             face = parsed.faces[i]
             origin = parsed.face_centroids[i].copy()
             a_info = parsed.face_analytical_info[i]

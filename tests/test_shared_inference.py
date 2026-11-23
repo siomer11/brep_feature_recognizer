@@ -35,6 +35,12 @@ def test_annotation_does_not_silently_accept_missing_or_wrong_part():
         normalize_ground_truth({'part_sha256': 'wrong'}, 2, 'abc')
     gt = normalize_ground_truth({'semantic_labels': [-1, 24], 'instances': []}, 2, 'abc')
     assert not gt['complete'] and gt['unlabeled_face_ids'] == [0] and gt['ignored_face_ids'] == []
+    with pytest.raises(ValueError, match='integer'):
+        normalize_ground_truth({'semantic_labels': [24.4], 'instances': []}, 1, 'abc')
+    with pytest.raises(ValueError, match='Invalid instance'):
+        normalize_ground_truth({'semantic_labels': [1], 'instances': [{'class_id': 1, 'face_ids': [0, 0]}]}, 1, 'abc')
+    with pytest.raises(ValueError, match='canonical STEP face IDs'):
+        normalize_ground_truth({'seg': {'99': 24}, 'instances': []}, 1, 'abc')
 
 
 def test_masking_hides_all_modalities_and_geometric_shortcuts():

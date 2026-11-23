@@ -7,30 +7,46 @@ from pathlib import Path
 import argparse
 import json
 import sys
+from itertools import combinations
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from src.instances.data import file_sha256, validate_labels
+from src.instances.annotation_review import (
+    normalize_annotation_provenance,
+    normalize_review,
+    step_face_owners,
+    validate_instance_owners,
+)
 
 
-def convert_annotation_to_labels(annotation, step_path, expected_faces):
-    if not annotation.get('annotation_complete'):
+def convert_annotation_to_labels(annotation, step_path, expected_faces, *, owners=None):
+    if annotation.get('annotation_complete') is not True:
         raise ValueError('Human annotation is not marked complete')
     if annotation.get('part_sha256') != file_sha256(step_path):
         raise ValueError('STEP SHA256 does not match annotation')
     if annotation.get('ignored_face_ids') or annotation.get('unlabeled_face_ids'):
         raise ValueError('Ignored or unlabelled faces cannot enter scored evaluation')
+    if ('review_confirmed' in annotation and annotation['review_confirmed'] is not True
+            or annotation.get('annotation_status') == 'human_draft_requires_review'):
+        raise ValueError('Annotation draft needs explicit human review confirmation')
     labels = annotation.get('semantic_labels')
     if labels is None or len(labels) != expected_faces or any(v is None for v in labels):
         raise ValueError('One confirmed semantic label is required per face')
     if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 24 for v in labels):
         raise ValueError('Semantic labels must be integers in 0..24')
+    normalize_annotation_provenance(annotation, labels, (), trusted=True)
+    if annotation.get('review_confirmed') is True and owners is None:
+        owners = step_face_owners(step_path, expected_faces)
+    if owners is not None and len(owners) != expected_faces:
+        raise ValueError('Canonical STEP solid owners do not cover the face list')
     matrix = np.zeros((expected_faces, expected_faces), dtype=int)
     seen = set()
-    for instance in annotation.get('instances', []):
+    instances = annotation.get('instances', [])
+    for instance in instances:
         faces, cls = instance.get('face_ids'), instance.get('class_id')
-        if not faces or not isinstance(cls, int) or not 0 <= cls < 24:
+        if not isinstance(faces, list) or not faces or type(cls) is not int or not 0 <= cls < 24:
             raise ValueError('Invalid instance class or empty mask')
         if any(not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < expected_faces for i in faces):
             raise ValueError('Invalid instance face ID')
@@ -42,16 +58,34 @@ def convert_annotation_to_labels(annotation, step_path, expected_faces):
         matrix[np.ix_(faces, faces)] = 1
     if seen != {i for i, cls in enumerate(labels) if cls != 24}:
         raise ValueError('Every feature face must have exactly one instance')
-    record = dict(seg={str(i): cls for i, cls in enumerate(labels)}, inst=matrix.tolist())
+    if owners is not None:
+        validate_instance_owners(instances, owners)
+    record = dict(seg={str(i): cls for i, cls in enumerate(labels)}, inst=matrix.tolist(),
+                  label_source='human_confirmed_instances')
+    review = normalize_review(annotation, instances, expected_faces, owners=owners, trusted=True)
+    if review['review_confirmed']:
+        record['part_sha256'] = annotation['part_sha256']
+    else:
+        review.pop('review_confirmed')
+    record.update(review)
     validate_labels(record, expected_faces)
     return record
 
 
 def import_annotations(intake_path, annotation_dir, output, confirm_family_splits=False):
-    intake = json.loads(Path(intake_path).read_text(encoding='utf-8'))
+    intake = json.loads(Path(intake_path).read_text(encoding='utf-8-sig'))
+    if confirm_family_splits and intake.get('formal_evaluation_eligible') is False:
+        raise ValueError('Intake is for draft review only and cannot be exported for scored evaluation')
     output = Path(output)
-    (output / 'labels').mkdir(parents=True, exist_ok=True)
     split_records = {'train': [], 'val': [], 'test': []}
+    split_names = {'train': 'train', 'dev': 'val', 'val': 'val', 'test': 'test'}
+    for field in ('family_id', 'part_sha256'):
+        reservations = {split: set() for split in split_records}
+        for entry in intake['selected']:
+            reservations[split_names[entry['annotation_split']]].add(entry[field])
+        if any(left.intersection(right) for left, right in combinations(reservations.values(), 2)):
+            raise ValueError(f'{field} leakage between annotation splits')
+    (output / 'labels').mkdir(parents=True, exist_ok=True)
     excluded = []
     for entry in intake['selected']:
         name = entry['source'] + '_' + Path(entry['filename']).stem
@@ -63,21 +97,24 @@ def import_annotations(intake_path, annotation_dir, output, confirm_family_split
                 path = alternate
         try:
             annotation = json.loads(path.read_text(encoding='utf-8-sig'))
+            if annotation.get('part_sha256') != entry['part_sha256']:
+                raise ValueError('Annotation belongs to a different STEP than the intake manifest')
+            if annotation.get('family_id', entry['family_id']) != entry['family_id']:
+                raise ValueError('Annotation family differs from the intake manifest')
+            if confirm_family_splits and annotation.get('review_confirmed') is not True:
+                raise ValueError('Scored evaluation requires explicit human review confirmation for each part')
             labels = convert_annotation_to_labels(annotation, entry['path'], entry['num_faces'])
             if not confirm_family_splits:
                 raise ValueError('Family split review must be confirmed before evaluation export')
             label_path = output / 'labels' / (name + '.json')
             label_path.write_text(json.dumps(labels, ensure_ascii=False, indent=2), encoding='utf-8')
-            split = 'val' if entry['annotation_split'] == 'dev' else 'test'
+            split = split_names[entry['annotation_split']]
             split_records[split].append(dict(part_id=name, step_path=entry['path'],
                 label_path=str(label_path.resolve()), family_id=entry['family_id'],
                 step_sha256=entry['part_sha256'], label_sha256=file_sha256(label_path),
                 label_source='human_confirmed_instances', num_faces=entry['num_faces']))
         except Exception as exc:
             excluded.append(dict(part_id=name, annotation_path=str(path), reason=str(exc)))
-    families = [{r['family_id'] for r in split_records[split]} for split in ('val', 'test')]
-    if families[0].intersection(families[1]):
-        raise ValueError('Family leakage between development and test annotations')
     result = dict(schema_version=1, source='human_annotated_industrial', external_evaluation=True,
                   family_splits_confirmed=confirm_family_splits, splits=split_records, excluded=excluded,
                   ready=bool(split_records['test']) and not excluded,

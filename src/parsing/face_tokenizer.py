@@ -55,6 +55,8 @@ def extract_part_preprocessing_inputs(
     radial_probe_angles: int = 16,
     heal_topology: bool = True,
     diagnostics: bool = False,
+    *,
+    fast_fov: bool = False,
 ) -> PartPreprocessedData:
     """从 STEP 文件或 TopoDS_Shape 一站式提取全部五路创新前处理特征."""
     parsed = (shape_or_path if isinstance(shape_or_path, ParsedBRepModel)
@@ -69,6 +71,7 @@ def extract_part_preprocessing_inputs(
     fov_prober = HybridFoVProber(
         num_rays=num_fov_rays,
         radial_angles=radial_probe_angles,
+        use_ray_bounds=fast_fov,
     )
     fov_features, probe_features = fov_prober.extract_all(parsed, lrf_list, diagnostics=diagnostics)
 

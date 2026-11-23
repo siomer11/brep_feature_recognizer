@@ -160,6 +160,7 @@ def load_instance_sample(step_path: str | Path, label_path: str | Path,
     pickle OCC objects; callers needing meshes should parse the same STEP again.
     """
     import torch
+    from src.holes.solids import partition_solids
     from src.parsing.face_tokenizer import extract_part_preprocessing_inputs
     from src.encoding.aag_builder import CoaxialEnhancedAAGBuilder
     from src.encoding.dfs_linearizer import DegreeHeuristicDFSLinearizer
@@ -185,6 +186,7 @@ def load_instance_sample(step_path: str | Path, label_path: str | Path,
               "label_path": str(label_path.resolve()), "data_version": DATA_VERSION,
               "fingerprint": fingerprint, "label_source": record.get("label_source", "MFInstSeg_true_instance_matrix"),
               "face_ids": list(range(prep.parsed.num_faces)), "face_order_verified": True,
+              "solid_owners": partition_solids(prep.parsed)[1],
               "prep_inputs": prep.to_tensor_dict(), "aag_inputs": aag.to_tensor_dict(),
               "dfs_perm": torch.as_tensor(perm, dtype=torch.long),
               "dfs_inv_perm": torch.as_tensor(inverse, dtype=torch.long),

@@ -17,7 +17,7 @@ from .recognizer import (
     AXIS_COS, _annular_bridges, _axial_apertures, _collect_walls, _inner_edge_map,
     _internal_conical_transitions, _radial_support, _revolved_bridges,
 )
-from .solids import partition_solids
+from .solids import bounded_material_probe, partition_solids
 from .thread_geometry import _fit_helix, _same_thread, _sample_edges, _spline_edges
 
 
@@ -111,8 +111,7 @@ def _solid_measurements(part, region, face_ids, inner_edges, face_tensor, axes):
     tolerance = max(1e-7, np.sqrt(part.face_areas[list(face_ids)].sum()) * 1e-6)
     walls, rounds = _collect_walls(part, tolerance, face_ids)
 
-    def inside(point):
-        return region.contains(point, tolerance * .1)
+    inside = bounded_material_probe(region, tolerance * .1)
 
     def record(field, ids, value=1.):
         _record(face_tensor, _FACE_COLUMNS, field, ids, value)

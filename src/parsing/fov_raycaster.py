@@ -34,6 +34,11 @@ from .step_parser import ParsedBRepModel
 from .lrf_builder import FaceLRFData
 
 
+_BARYCENTRIC_MARGIN = 0.04
+_HIT_DETERMINANT_TOLERANCE = 1e-7
+_TRIANGLES_PER_BLOCK = 64
+
+
 def generate_fibonacci_hemisphere_rays(num_rays: int = 64, outward: bool = True) -> np.ndarray:
     """在局部坐标系单位半球上生成确定性 Fibonacci 均匀采样射线方向 (num_rays, 3)."""
     golden_ratio = (1.0 + math.sqrt(5.0)) / 2.0
@@ -52,10 +57,77 @@ def generate_fibonacci_hemisphere_rays(num_rays: int = 64, outward: bool = True)
     return rays
 
 
+class _RayBounds:
+    """Conservative bounds over small groups of the original UV triangles."""
+
+    def __init__(self, v0, e1, e2):
+        # The intersection kernel accepts an expanded barycentric simplex.
+        margin = _BARYCENTRIC_MARGIN
+        expanded0 = v0 - margin * e1 - margin * e2
+        expanded1 = v0 + (1 + 2 * margin) * e1 - margin * e2
+        expanded2 = v0 - margin * e1 + (1 + 2 * margin) * e2
+        minimum = np.minimum(np.minimum(expanded0, expanded1), expanded2)
+        maximum = np.maximum(np.maximum(expanded0, expanded1), expanded2)
+        centers = (minimum + maximum) / 2
+        groups = []
+
+        def split(indices):
+            if len(indices) <= _TRIANGLES_PER_BLOCK:
+                groups.append(indices)
+                return
+            axis = np.ptp(centers[indices], axis=0).argmax()
+            ordered = indices[np.argsort(centers[indices, axis], kind='stable')]
+            first, second = np.array_split(ordered, 2)
+            split(first)
+            split(second)
+
+        split(np.arange(len(v0)))
+        self.minimum = np.stack([minimum[rows].min(0) for rows in groups])
+        self.maximum = np.stack([maximum[rows].max(0) for rows in groups])
+        self.magnitude = np.asarray([np.abs(v0[rows]).max() for rows in groups])
+        self.edge_product = np.asarray([np.abs(e1[rows]).max() * np.abs(e2[rows]).max() for rows in groups])
+        self.block_for_triangle = np.empty(len(v0), dtype=np.int32)
+        for i, rows in enumerate(groups):
+            self.block_for_triangle[rows] = i
+
+    def candidate_triangles(self, origins, directions, min_t):
+        origin_magnitude = np.max(np.abs(origins))
+        direction_magnitude = np.max(np.abs(directions))
+        if max(origin_magnitude, direction_magnitude, abs(min_t)) >= 1e40 or not (
+                np.isfinite(origins).all() and np.isfinite(directions).all() and np.isfinite(min_t)):
+            return None
+
+        # Bound rounding in the scalar triple products and the reconstruction
+        # of a ray point using the minimum accepted determinant. Account for
+        # cancellation in origin minus vertex and for rounding at a slab edge.
+        roundoff = 512 * np.finfo(np.float64).eps / _HIT_DETERMINANT_TOLERANCE
+        pad = roundoff * (1 + origin_magnitude + self.magnitude) * (1 + direction_magnitude * self.edge_product)
+        lower = self.minimum - pad[:, None]
+        upper = self.maximum + pad[:, None]
+        enter = np.full((len(origins), len(lower)), min_t, dtype=np.float64)
+        exit = np.full_like(enter, np.inf)
+        with np.errstate(over='ignore'):
+            for axis in range(3):
+                origin = origins[:, axis, None]
+                direction = directions[:, axis, None]
+                parallel = direction == 0
+                divisor = np.where(parallel, 1., direction)
+                first = (lower[:, axis] - origin) / divisor
+                second = (upper[:, axis] - origin) / divisor
+                inside = (origin >= lower[:, axis]) & (origin <= upper[:, axis])
+                near = np.where(parallel, np.where(inside, -np.inf, np.inf), np.minimum(first, second))
+                far = np.where(parallel, np.where(inside, np.inf, -np.inf), np.maximum(first, second))
+                np.maximum(enter, near, out=enter)
+                np.minimum(exit, far, out=exit)
+        active = np.any(enter <= exit, axis=0)
+        # flatnonzero preserves original triangle order, including tied hits.
+        return None if active.all() else np.flatnonzero(active[self.block_for_triangle])
+
+
 class DeterministicBRepRayIntersector:
     """确定性 SO(3) 等变 B-Rep 曲面射线求交引擎."""
 
-    def __init__(self, parsed: ParsedBRepModel, uv_res: int = 8):
+    def __init__(self, parsed: ParsedBRepModel, uv_res: int = 8, *, use_ray_bounds=False):
         self.parsed = parsed
         self.uv_res = uv_res
         self.v0: np.ndarray = np.zeros((0, 3), dtype=np.float64)
@@ -65,6 +137,10 @@ class DeterministicBRepRayIntersector:
         self.tri_face_ids: np.ndarray = np.zeros((0,), dtype=np.int32)
         self.tri_concavity: np.ndarray = np.zeros((0,), dtype=np.float64)
         self._build_equivariant_mesh()
+        self._ray_bounds = None
+        if use_ray_bounds and len(self.v0) > _TRIANGLES_PER_BLOCK:
+            if all((np.abs(vertices) < 1e40).all() for vertices in (self.v0, self.e1, self.e2)):
+                self._ray_bounds = _RayBounds(self.v0, self.e1, self.e2)
 
     def _build_equivariant_mesh(self) -> None:
         """从每张面片的本征 UV 域构建经 FClass2d 裁剪的确定性自适应分辨率三角网格 (100% SO(3) 等变)."""
@@ -164,8 +240,15 @@ class DeterministicBRepRayIntersector:
         min_t: float = 1e-3,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """BLAS 矩阵加速 + 稀疏有效列压缩 Möller–Trumbore 射线求交."""
+        triangles = None
+        if self._ray_bounds is not None and len(origins):
+            triangles = self._ray_bounds.candidate_triangles(origins, directions, min_t)
+        return self._cast_rays_batch(origins, directions, ignore_face_id, min_t, triangles)
+
+    def _cast_rays_batch(self, origins, directions, ignore_face_id, min_t, triangles):
+        ids = slice(None) if triangles is None else triangles
         R_count = origins.shape[0]
-        T_count = self.v0.shape[0]
+        T_count = self.v0.shape[0] if triangles is None else len(triangles)
         if T_count == 0 or R_count == 0:
             return (
                 np.zeros(R_count, dtype=np.float64),
@@ -175,45 +258,52 @@ class DeterministicBRepRayIntersector:
                 np.full(R_count, -1, dtype=np.int32),
             )
 
-        a = directions @ self.c21_T                           # (R, T)
+        c21_T = self.c21_T if triangles is None else np.ascontiguousarray(self.c21_T[:, triangles])
+        a = directions @ c21_T                                # (R, T)
         inv_a = np.where(np.abs(a) > 1e-10, 1.0 / np.where(np.abs(a) > 1e-10, a, 1.0), 0.0)
 
         if R_count == 1 or (np.array_equal(origins[0], origins[-1]) and np.all(origins == origins[0])):
+            v0x, v0y, v0z = self.v0_T[:, ids]
+            e1x, e1y, e1z = self.e1_T[:, ids]
+            e2x, e2y, e2z = self.e2_T[:, ids]
             o = origins[0]
-            sx = o[0] - self.v0_T[0]
-            sy = o[1] - self.v0_T[1]
-            sz = o[2] - self.v0_T[2]
+            sx = o[0] - v0x
+            sy = o[1] - v0y
+            sz = o[2] - v0z
 
             qu_T = np.empty((3, T_count), dtype=np.float64)
-            qu_T[0] = self.e2_T[1] * sz - self.e2_T[2] * sy
-            qu_T[1] = self.e2_T[2] * sx - self.e2_T[0] * sz
-            qu_T[2] = self.e2_T[0] * sy - self.e2_T[1] * sx
+            qu_T[0] = e2y * sz - e2z * sy
+            qu_T[1] = e2z * sx - e2x * sz
+            qu_T[2] = e2x * sy - e2y * sx
 
             qv_T = np.empty((3, T_count), dtype=np.float64)
-            qv_T[0] = sy * self.e1_T[2] - sz * self.e1_T[1]
-            qv_T[1] = sz * self.e1_T[0] - sx * self.e1_T[2]
-            qv_T[2] = sx * self.e1_T[1] - sy * self.e1_T[0]
+            qv_T[0] = sy * e1z - sz * e1y
+            qv_T[1] = sz * e1x - sx * e1z
+            qv_T[2] = sx * e1y - sy * e1x
 
-            t_num = self.e2_T[0] * qv_T[0] + self.e2_T[1] * qv_T[1] + self.e2_T[2] * qv_T[2]
+            t_num = e2x * qv_T[0] + e2y * qv_T[1] + e2z * qv_T[2]
             t = inv_a * t_num[None, :]
             u = inv_a * (directions @ qu_T)
             v = inv_a * (directions @ qv_T)
         else:
-            s = origins[:, None, :] - self.v0[None, :, :]     # (R, T, 3)
-            hx = directions[:, 1:2] * self.e2[None, :, 2] - directions[:, 2:3] * self.e2[None, :, 1]
-            hy = directions[:, 2:3] * self.e2[None, :, 0] - directions[:, 0:1] * self.e2[None, :, 2]
-            hz = directions[:, 0:1] * self.e2[None, :, 1] - directions[:, 1:2] * self.e2[None, :, 0]
+            s = origins[:, None, :] - self.v0[ids][None, :, :]  # (R, T, 3)
+            e1, e2 = self.e1[ids][None, :, :], self.e2[ids][None, :, :]
+            hx = directions[:, 1:2] * e2[:, :, 2] - directions[:, 2:3] * e2[:, :, 1]
+            hy = directions[:, 2:3] * e2[:, :, 0] - directions[:, 0:1] * e2[:, :, 2]
+            hz = directions[:, 0:1] * e2[:, :, 1] - directions[:, 1:2] * e2[:, :, 0]
             u = inv_a * (s[:, :, 0] * hx + s[:, :, 1] * hy + s[:, :, 2] * hz)
 
-            qx = s[:, :, 1] * self.e1[None, :, 2] - s[:, :, 2] * self.e1[None, :, 1]
-            qy = s[:, :, 2] * self.e1[None, :, 0] - s[:, :, 0] * self.e1[None, :, 2]
-            qz = s[:, :, 0] * self.e1[None, :, 1] - s[:, :, 1] * self.e1[None, :, 0]
+            qx = s[:, :, 1] * e1[:, :, 2] - s[:, :, 2] * e1[:, :, 1]
+            qy = s[:, :, 2] * e1[:, :, 0] - s[:, :, 0] * e1[:, :, 2]
+            qz = s[:, :, 0] * e1[:, :, 1] - s[:, :, 1] * e1[:, :, 0]
             v = inv_a * (directions[:, 0:1] * qx + directions[:, 1:2] * qy + directions[:, 2:3] * qz)
-            t = inv_a * (self.e2[None, :, 0] * qx + self.e2[None, :, 1] * qy + self.e2[None, :, 2] * qz)
+            t = inv_a * (e2[:, :, 0] * qx + e2[:, :, 1] * qy + e2[:, :, 2] * qz)
 
-        cand_mask = (t > min_t) & (u > -0.04) & (v > -0.04) & ((u + v) < 1.04) & (np.abs(a) > 1e-7)
+        margin = _BARYCENTRIC_MARGIN
+        threshold = _HIT_DETERMINANT_TOLERANCE
+        cand_mask = (t > min_t) & (u > -margin) & (v > -margin) & ((u + v) < 1 + margin) & (np.abs(a) > threshold)
         if ignore_face_id >= 0:
-            cand_mask[:, self.tri_face_ids == ignore_face_id] = False
+            cand_mask[:, self.tri_face_ids[ids] == ignore_face_id] = False
 
         active_cols = np.flatnonzero(np.any(cand_mask, axis=0))
         if active_cols.size == 0:
@@ -232,9 +322,9 @@ class DeterministicBRepRayIntersector:
         b_min_c = np.minimum(np.minimum(u_c, v_c), 1.0 - u_c - v_c)
         scale_t = max(min_t * 500.0, 1.0)
 
-        w_par = np.clip((np.abs(a_c) - 1e-7) / 1e-5, 0.0, 1.0)
+        w_par = np.clip((np.abs(a_c) - threshold) / 1e-5, 0.0, 1.0)
         w_t = np.clip((t_c - min_t) / (1e-3 * scale_t), 0.0, 1.0)
-        w_bary = np.clip((b_min_c + 0.04) / 0.04, 0.0, 1.0)
+        w_bary = np.clip((b_min_c + margin) / margin, 0.0, 1.0)
         w_valid = w_par * w_t * w_bary                        # (R, C_active)
 
         hit_flags = np.max(w_valid, axis=-1)                  # (R,)
@@ -255,17 +345,18 @@ class DeterministicBRepRayIntersector:
         raw_dists = np.sum(alpha_bar * np.maximum(t_c, 0.0), axis=-1)
         hit_dists = np.where(has_any, hit_flags * raw_dists, 0.0)
 
-        avg_normals = alpha_bar @ self.tri_normals[active_cols]  # (R, 3)
+        active_triangles = active_cols if triangles is None else triangles[active_cols]
+        avg_normals = alpha_bar @ self.tri_normals[active_triangles]  # (R, 3)
         avg_norms_len = np.linalg.norm(avg_normals, axis=-1, keepdims=True)
         avg_normals = np.where(avg_norms_len > 1e-12, avg_normals / np.maximum(avg_norms_len, 1e-12), 0.0)
 
         cos_inc = np.abs(np.sum(directions * avg_normals, axis=-1))
         hit_cos = np.where(has_any, hit_flags * cos_inc, 0.0)
-        avg_conc = np.sum(alpha_bar * self.tri_concavity[active_cols][None, :], axis=-1)
+        avg_conc = np.sum(alpha_bar * self.tri_concavity[active_triangles][None, :], axis=-1)
         hit_conc = np.where(has_any, hit_flags * avg_conc, 0.0)
 
         best_col_idx = np.argmax(alpha, axis=-1)
-        hit_fids = np.where(hit_flags > 0.5, self.tri_face_ids[active_cols[best_col_idx]], -1)
+        hit_fids = np.where(hit_flags > 0.5, self.tri_face_ids[active_triangles[best_col_idx]], -1)
 
         return hit_flags, hit_dists, hit_cos, hit_conc, hit_fids
 
@@ -279,11 +370,14 @@ class HybridFoVProber:
         radial_angles: int = 16,
         coaxial_angle_tol_deg: float = 1.5,
         coaxial_dist_tol_ratio: float = 0.05,
+        *,
+        use_ray_bounds: bool = False,
     ):
         self.num_rays = num_rays
         self.radial_angles = radial_angles
         self.cos_coax_tol = math.cos(math.radians(coaxial_angle_tol_deg))
         self.coaxial_dist_tol_ratio = coaxial_dist_tol_ratio
+        self.use_ray_bounds = use_ray_bounds
         self.ov_local_rays = generate_fibonacci_hemisphere_rays(num_rays, outward=True)
         self.iv_local_rays = generate_fibonacci_hemisphere_rays(num_rays, outward=False)
 
@@ -297,7 +391,7 @@ class HybridFoVProber:
         M = parsed.num_faces
         self.trace = [] if diagnostics else None
         scale = max(parsed.characteristic_scale, 1e-6)
-        intersector = DeterministicBRepRayIntersector(parsed, uv_res=8)
+        intersector = DeterministicBRepRayIntersector(parsed, uv_res=8, use_ray_bounds=self.use_ray_bounds)
 
         fov_features = np.zeros((M, self.num_rays * 8), dtype=np.float64)
         probe_features = np.zeros((M, 64), dtype=np.float64)

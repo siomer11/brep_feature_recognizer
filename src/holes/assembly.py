@@ -1,5 +1,5 @@
 """Recognize hole instances and record separate thread and assembly evidence."""
-from collections import Counter
+from collections import Counter, defaultdict
 
 from .recognizer import recognize_holes
 from .solids import partition_solids
@@ -26,6 +26,42 @@ def _merge_modeled_threads(instances, modeled):
     return sorted(combined + modeled, key=lambda instance: instance['face_ids'][0])
 
 
+def _attach_nested_bores(part, regions, owners, observations):
+    from .bore_profile import nested_bore_profiles
+
+    by_solid = defaultdict(list)
+    for rule_id, rule in enumerate(observations):
+        for axis_id, candidate in enumerate(rule.get('axis_candidates', [rule])):
+            by_solid[rule['solid_id']].append((rule_id, axis_id, candidate))
+    for solid in regions:
+        entries = by_solid[solid.solid_id]
+        if len(entries) < 2:
+            continue
+        replacements = {}
+        owned = [face for face in solid.face_ids if owners[face] == solid.solid_id]
+        for profile in nested_bore_profiles(part, solid, [entry[2] for entry in entries], owned):
+            members = [entries[i] for i in profile['member_indices']]
+            # Preserve each contributor even when both axes came from the same
+            # intersection. The hole-system baseline still owns its original mask.
+            evidence = dict(profile['evidence'], component_faces=[
+                dict(rule_index=rule_id, axis_index=axis_id, face_ids=row['face_ids'])
+                for rule_id, axis_id, row in members])
+            candidate = {k: v for k, v in profile.items() if k != 'member_indices'}
+            candidate.update(solid_id=solid.solid_id, evidence=evidence,
+                             source_rule_indices=sorted({rule_id for rule_id, _, _ in members}))
+            for rule_id, axis_id, _ in members:
+                replacements[rule_id, axis_id] = None
+            replacements[members[0][:2]] = candidate
+        for rule_id in sorted({rule_id for rule_id, _ in replacements}):
+            rule = observations[rule_id]
+            revised = []
+            for axis_id, row in enumerate(rule.get('axis_candidates', [rule])):
+                replacement = replacements.get((rule_id, axis_id), row)
+                if replacement is not None:
+                    revised.append(replacement)
+            rule['axis_candidates'] = revised
+
+
 def recognize_hole_assembly(part, *, solid_partition=None):
     partition = solid_partition if solid_partition is not None else partition_solids(part)
     regions, owners = partition
@@ -37,6 +73,7 @@ def recognize_hole_assembly(part, *, solid_partition=None):
                if all(owners[i] == region.solid_id for i in hole['face_ids'])]
     instances = _merge_modeled_threads(smooth, modeled)
     instances = annotate_mating_threads(part, instances, external)
+    _attach_nested_bores(part, regions, owners, instances)
 
     counts = Counter(hole['solid_id'] for hole in instances)
     profiles_by_solid = {}

@@ -431,8 +431,192 @@ def _recognize_region(part, solid, face_ids, inner_edges):
         if recognition is not None:
             recognition['solid_id'] = solid.solid_id
             recognition['evidence']['probe_solid_id'] = solid.solid_id
+            if crossing:
+                recognition['axis_candidates'] = _crossing_axis_candidates(
+                    part, [axis_groups[i] for i in sorted(assembly)], walls, rounds, bridges,
+                    blend_walls, rim_faces, inner_edges, face_ids, inside, tolerance, solid.solid_id)
+            elif guides and _obround_has_raised_island(part, region, group, walls, inner_edges, tolerance):
+                recognition['axis_candidates'] = []
+                recognition['evidence']['axis_candidate_exclusion_reason'] = 'annular_slot_floor_with_raised_island'
             result.append(recognition)
     return result
+
+
+def _obround_has_raised_island(part, region, group, walls, inner_edges, tolerance):
+    """An obround recess with a matching material island has an annular floor."""
+    axes = _distinct_axes(group, walls, tolerance)
+    for floor in {j for i in region for j, _ in part.face_adj_list[i]} & inner_edges.keys():
+        info = part.face_analytical_info[floor]
+        if info['type_id'] != 0 or abs(np.dot(part.face_normals[floor], axes[0][0].axis)) < AXIS_COS:
+            continue
+        inner = inner_edges[floor]
+        outer_neighbors = {j for j, e in part.face_adj_list[floor] if e not in inner}
+        if outer_neighbors != region:
+            continue
+        inward = part.face_normals[floor]
+        def height(i):
+            return np.dot(part.face_centroids[i] - part.face_centroids[floor], inward)
+
+        if any(height(i) <= tolerance for i in group):
+            continue
+        island = [part.face_analytical_info[j] for j, e in part.face_adj_list[floor]
+                  if e in inner and height(j) > tolerance and part.face_analytical_info[j]['type_id'] == 1
+                  and not part.face_analytical_info[j]['is_concave_rotational']]
+        if all(any(0 < item['radius'] < wall.radius - tolerance
+                   and abs(np.dot(item['axis_dir'], wall.axis)) >= AXIS_COS
+                   and np.linalg.norm(np.cross(item['axis_loc'] - wall.origin, wall.axis)) <= tolerance
+                   for item in island) for wall, _ in axes):
+            return True
+    return False
+
+
+def _circumferential_sections(group, walls, tolerance):
+    """Retain closed cylindrical/conical sections, including complementary seam patches."""
+    complete = {i for i in group if walls[i].sweep >= 2 * math.pi - .02}
+    pending = group - complete
+    while pending:
+        first = walls[min(pending)]
+        axis, origin = first.axis, first.origin
+        limits = (*first.extent(axis, origin), *first.radii)
+        layer = {i for i in pending if walls[i].kind == first.kind and np.allclose(
+            (*walls[i].extent(axis, origin), *walls[i].radii), limits, rtol=0, atol=4 * tolerance)}
+        pending -= layer
+        if sum(walls[i].sweep for i in layer) < 2 * math.pi - .02:
+            continue
+        # Compute the actual angular union; overlapping patches do not fill a gap.
+        basis = None
+        arcs = []
+        for i in sorted(layer):
+            w = walls[i]
+            ends = w.ends - origin
+            radial = ends - (ends @ axis)[:, None] * axis
+            direction = radial[np.argmax(np.linalg.norm(radial, axis=1))]
+            direction = direction / np.linalg.norm(direction)
+            if basis is None:
+                basis = direction
+            angle = math.atan2(np.dot(direction, np.cross(axis, basis)), np.dot(direction, basis))
+            start = (angle - w.sweep / 2) % (2 * math.pi)
+            stop = start + w.sweep
+            arcs.append((start, min(stop, 2 * math.pi)))
+            if stop > 2 * math.pi:
+                arcs.append((0., stop - 2 * math.pi))
+        end = covered = 0.
+        for left, right in sorted(arcs):
+            covered += max(0., right - max(end, left))
+            end = max(end, right)
+        if covered >= 2 * math.pi - .02:
+            complete |= layer
+    return complete
+
+
+def _join_bore_across_lumen(part, groups, walls, inside, tolerance):
+    """Reconnect equal-diameter drill segments on opposite sides of the same crossing bore."""
+    owner = {i: index for index, group in enumerate(groups) for i in group}
+    components = _Components(range(len(groups)))
+    branches = defaultdict(set)
+    for i, index in owner.items():
+        wall = walls[i]
+        if wall.kind != 1:
+            continue
+        for j, _ in part.face_adj_list[i]:
+            if j in owner and owner[j] != index and abs(np.dot(wall.axis, walls[j].axis)) < AXIS_COS:
+                branches[owner[j]].add(i)
+    for host_index, members in branches.items():
+        host = walls[min(groups[host_index])]
+        ordered = sorted(members)
+        for k, i in enumerate(ordered):
+            left = walls[i]
+            axis, origin = left.axis, left.origin
+            cosine = np.dot(axis, host.axis)
+            if abs(cosine) >= AXIS_COS:
+                continue
+            delta = host.origin - origin
+            middle = (np.dot(delta, axis) - cosine * np.dot(delta, host.axis)) / (1 - cosine * cosine)
+            for j in ordered[k + 1:]:
+                right = walls[j]
+                if (owner[j] == owner[i] or abs(left.radius - right.radius) > tolerance
+                        or not _coaxial(left, right, tolerance)):
+                    continue
+                (_, gap_start), (gap_end, _) = sorted((left.extent(axis, origin), right.extent(axis, origin)))
+                if gap_start + tolerance >= gap_end or not gap_start <= middle <= gap_end:
+                    continue
+                if all(not inside(origin + t * axis) for t in np.linspace(gap_start, gap_end, 11)):
+                    components.merge(owner[i], owner[j])
+    return [set().union(*(groups[i] for i in members)) for members in components.groups()]
+
+
+def _crossing_axis_candidates(part, groups, walls, rounds, bridges, blends, rims, inner_edges,
+                              solid_faces, inside, tolerance, solid_id):
+    """Measure independent bore axes without inheriting support from a crossing branch."""
+    candidates = []
+    for group in _join_bore_across_lumen(part, groups, walls, inside, tolerance):
+        group = _circumferential_sections(group, walls, tolerance)
+        if not group:
+            continue
+        main = max((walls[i] for i in group), key=lambda w: (
+            w.kind == 1, np.ptp(w.extent(w.axis, w.origin)), -w.face_id))
+        shoulders = {i for i, neighbors in bridges if neighbors <= group}
+        fillets = {i for i in rims if _coaxial(main, rounds[i], tolerance)
+                   and any(j in group for j, _ in part.face_adj_list[i])}
+        transitions = [w for w in blends if all(j in group for j, _ in part.face_adj_list[w.face_id])]
+        region = group | shoulders | fillets | {w.face_id for w in transitions}
+        openings = defaultdict(set)
+        caps, junctions, mouth_continuation = set(), set(), set()
+        for i in sorted(region):
+            for j, edge in part.face_adj_list[i]:
+                if j not in solid_faces or j in region:
+                    continue
+                if edge in inner_edges.get(j, set()):
+                    openings[j].add(edge)
+                elif (part.face_analytical_info[j]['type_id'] == 0 and j not in inner_edges
+                      and all(k in region for k, _ in part.face_adj_list[j])):
+                    caps.add(j)
+                if j in walls and abs(np.dot(main.axis, walls[j].axis)) < AXIS_COS:
+                    junctions.add(j)
+                if (i in fillets and j in walls and _coaxial(main, walls[j], tolerance)
+                        and any(e in inner_edges.get(k, set()) for k, e in part.face_adj_list[j] if k not in region)):
+                    # An analytic continuation across a mouth fillet can lead to the actual aperture.
+                    mouth_continuation.add(j)
+        if not openings and not mouth_continuation:
+            continue
+        support = 0.
+        for i in sorted(group):
+            support = max(support, _radial_support(walls[i], inside, tolerance))
+            if support == 1.:
+                break
+        if support < .82:
+            continue
+        axis, origin = main.axis, main.origin
+        sections = [walls[i] for i in sorted(group)] + [rounds[i] for i in sorted(fillets)] + transitions
+        bounds = [w.extent(axis, origin) for w in sections]
+        low, high = min(lo for lo, _ in bounds), max(hi for _, hi in bounds)
+        if high - low <= tolerance:
+            continue
+        candidate = _classify(part, walls, rounds, region, group, main, openings, caps, shoulders,
+                              fillets, set(), False, tolerance, inside, support, [], transitions)
+        if candidate is None:
+            diameter = 2 * min((walls[i].radius for i in group if walls[i].kind == 1),
+                               default=min(w.radii[0] for w in sections))
+            roles = {i: 'main_bore_wall' for i in group}
+            roles.update({i: 'counterbore_shoulder' for i in shoulders})
+            roles.update({i: 'entry_chamfer_fillet' for i in fillets})
+            roles.update({i: 'flat_bottom' for i in caps})
+            roles.update({w.face_id: 'bore_transition_wall' for w in transitions})
+            candidate = dict(class_id=None, face_ids=sorted(region | caps), face_roles=roles,
+                             parameters=dict(diameter_mm=_number(diameter), depth_mm=_number(high - low),
+                                             axis_vector=axis.tolist(), is_through=None,
+                                             segments=_dimension_segments(sections, axis, origin, low, tolerance)),
+                             evidence=dict(opening_face_ids=sorted(openings), notes=['hole_subtype_unconfirmed']))
+        if not candidate['parameters'].get('is_through') and not caps and not any(
+                walls[i].kind == 2 and min(walls[i].radii) <= tolerance * 4 for i in group):
+            candidate['parameters']['is_through'] = None
+        candidate['solid_id'] = solid_id
+        candidate['evidence'].update(
+            probe_solid_id=solid_id, probe_method='occt_solid_classification', radial_material_support=_number(support),
+            circumferential_wall_face_ids=sorted(group), intersection_wall_face_ids=sorted(junctions),
+            mouth_continuation_face_ids=sorted(mouth_continuation))
+        candidates.append(candidate)
+    return candidates
 
 
 def _stepped_bottom(part, walls, face_ids, main, openings, inner_edges, inside, tolerance):

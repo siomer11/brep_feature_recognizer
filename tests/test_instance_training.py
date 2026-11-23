@@ -71,6 +71,14 @@ def test_label_fraction_subsets_are_nested_independent_of_input_order():
         training.nested_training_subset(samples, 0)
 
 
+def test_family_lock_applies_even_when_step_bytes_and_ids_differ(tmp_path):
+    train = record('source', step_sha256='source-hash', family_id='family-a')
+    test = record('reexport', step_sha256='reexport-hash', family_id='family-a')
+    path = write_manifest(tmp_path, {'train': [train], 'test': [test]})
+    with pytest.raises(ValueError, match='Geometry family crosses splits'):
+        training.read_manifest(path)
+
+
 def test_external_evaluation_cannot_reuse_training_step(tmp_path, monkeypatch):
     step = tmp_path/'a.step'
     step.write_bytes(b'original training content')
@@ -158,6 +166,111 @@ def test_validation_threshold_selection_prioritizes_pq_then_exact(monkeypatch):
     monkeypatch.setattr(training, 'evaluate_cached_predictions', evaluate)
     thresholds, report = training.select_validation_thresholds([], [], 'query')
     assert thresholds['score_threshold'] == .25 and report['instances']['pq'] == .8
+
+
+def subtype_fixture(category=None, subtype_source='human_reviewed'):
+    instance = {'class_id': 1, 'face_ids': [0]}
+    if category is not None:
+        instance.update(hole_subtype_id=category, hole_subtype_source=subtype_source)
+    sample = {'gt_instances': [instance], 'gt_face_labels': torch.tensor([1]),
+              'gt_inst_matrix': torch.ones((1, 1), dtype=torch.int64)}
+    semantic = torch.full((1, 25), -10.)
+    semantic[0, 1] = 10.
+    logits = torch.full((1, 13), -10.)
+    logits[0, 0] = 10.
+    output = {'semantic_logits': semantic, 'query_class_logits': semantic, 'mask_logits': torch.tensor([[10.]]),
+              'physical_pairs': torch.empty((2, 0), dtype=torch.long), 'hole_subtype_logits': logits}
+    return output, sample
+
+
+def test_no_subtype_threshold_selected_on_official_validation_without_fine_labels(monkeypatch):
+    output, sample = subtype_fixture()
+    _, pseudo = subtype_fixture(0, 'geometry_rule_pseudo')
+    monkeypatch.setattr(training, 'evaluate_cached_predictions',
+                        lambda *args, **kwargs: pytest.fail('No trusted class is eligible for calibration'))
+    calibration = training.select_subtype_threshold([output, output], [sample, pseudo], 'unified', {}, [0, 10])
+    assert calibration['status'] == 'no_trusted_validation'
+    assert calibration['trusted_support_by_class'] == {}
+    assert 'threshold' not in calibration
+    frozen = training.checkpoint_subtype_calibration({
+        'hole_subtype_supervision': {'trained_class_ids': [0, 10], 'matched_training_instances': 2},
+        'hole_subtype_calibration': calibration,
+        'thresholds': {'subtype_threshold': .5},
+    }, head_enabled=True)
+    assert frozen['validated_class_ids'] == [] and frozen['threshold'] is None
+
+
+def test_subtype_calibration_only_enables_classes_with_training_and_validation_true_positives():
+    output, labelled = subtype_fixture(0)
+    _, class_without_true_positives = subtype_fixture(1)
+    calibration = training.select_subtype_threshold([output, output], [labelled, class_without_true_positives],
+        'unified', {}, [0, 1, 10], validation_domain='supplemental')
+    frozen = training.checkpoint_subtype_calibration({
+        'hole_subtype_supervision': {'trained_class_ids': [0, 1, 10], 'matched_training_instances': 3},
+        'hole_subtype_calibration': calibration,
+        'thresholds': {'subtype_threshold': calibration['threshold']},
+    }, head_enabled=True)
+    assert frozen['validated_class_ids'] == [0]
+    assert frozen['trusted_support_by_class'] == {'0': 1, '1': 1}
+    assert frozen['true_positives_by_class'] == {'0': 1, '1': 0}
+    assert 0 < frozen['validation_macro_f1'] < 1
+    assert frozen['validation_domain'] == 'supplemental'
+
+
+def test_trusted_validation_with_no_true_positives_leaves_subtype_threshold_unset():
+    output, sample = subtype_fixture(0)
+    output['mask_logits'] = torch.tensor([[-10.]])
+    calibration = training.select_subtype_threshold([output], [sample], 'unified', {}, [0])
+    assert calibration['status'] == 'no_validation_true_positives'
+    assert calibration['validation_macro_f1'] == 0
+    assert 'threshold' not in calibration
+    frozen = training.checkpoint_subtype_calibration({
+        'hole_subtype_supervision': {'trained_class_ids': [0], 'matched_training_instances': 1},
+        'hole_subtype_calibration': calibration,
+    }, head_enabled=True)
+    assert frozen['status'] == 'no_validation_true_positives'
+    assert frozen['trusted_support_by_class'] == {'0': 1}
+    assert frozen['true_positives_by_class'] == {'0': 0}
+    assert frozen['validated_class_ids'] == []
+
+
+def test_locked_test_truth_does_not_enable_uncalibrated_subtype_output(tmp_path, monkeypatch):
+    step = tmp_path / 'unseen.step'
+    step.write_bytes(b'unseen')
+    manifest = write_manifest(tmp_path, {'test': [record('unseen')]})
+    checkpoint = tmp_path / 'model.pt'
+    torch.save({'model_config': {'variant': 'unified'}, 'model_state_dict': {},
+                'thresholds': {'subtype_threshold': .5},
+                'hole_subtype_supervision': {'trained_class_ids': [0], 'matched_training_instances': 1},
+                'hole_subtype_calibration': {'source_split': 'val', 'status': 'no_trusted_validation'},
+                'provenance': {'source_manifest_digest': training.manifest_digest(manifest),
+                               'train_step_hashes': ['train'], 'val_step_hashes': ['val']}}, checkpoint)
+
+    class FakeModel:
+        variant = 'unified'
+        use_geometry = False
+        hole_subtypes = True
+        num_queries = 2
+
+        def __init__(self, **kwargs): pass
+        def to(self, device): return self
+        def load_state_dict(self, state, strict=True): pass
+
+    output, sample = subtype_fixture(0)
+    sample['step_path'] = str(step)
+    monkeypatch.setattr(training, 'InstanceRecognizer', FakeModel)
+    monkeypatch.setattr(training, 'load_manifest_samples', lambda *args: [sample])
+    monkeypatch.setattr(training, 'collect_predictions', lambda *args: [output])
+    args = Namespace(checkpoint=str(checkpoint), manifest=str(manifest), external_evaluation=False,
+                     device='cpu', cache_dir=None, output_dir=str(tmp_path))
+
+    result = training.evaluate_test_from_manifest(args)
+    report = json.loads(Path(result['report']).read_text(encoding='utf-8'))
+    assert result['test_metrics']['pq'] == 1.0
+    assert report['holes']['subtypes']['trusted_known'] == 1
+    assert report['holes']['subtypes']['macro_f1'] is None
+    assert report['hole_subtype_calibration']['validated_class_ids'] == []
+    assert 'subtype_threshold' not in report['thresholds']
 
 
 def test_merge_split_aggregation_uses_instance_counts_not_part_means():

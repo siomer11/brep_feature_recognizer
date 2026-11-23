@@ -21,14 +21,18 @@ ROOT = Path(__file__).resolve().parents[1]
 SPLITS = ("train", "val", "test")
 
 
-def digest_file(path):
+def digest_stream(stream):
     digest, crc, size = hashlib.sha256(), 0, 0
-    with Path(path).open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-            crc = zlib.crc32(block, crc)
-            size += len(block)
+    for block in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(block)
+        crc = zlib.crc32(block, crc)
+        size += len(block)
     return {"sha256": digest.hexdigest(), "crc32": crc & 0xffffffff, "bytes": size}
+
+
+def digest_file(path):
+    with Path(path).open("rb") as stream:
+        return digest_stream(stream)
 
 
 def safe_member(info):
@@ -45,6 +49,15 @@ def safe_member(info):
     return path
 
 
+def validate_part_id(value, source):
+    if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", value)
+            or value.endswith(".") or ".." in value):
+        raise ValueError(f"Unsafe part ID in {source}: {value!r}")
+    reserved = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+    if value.split(".")[0].upper() in reserved:
+        raise ValueError(f"Reserved part ID in {source}: {value!r}")
+
+
 def read_partitions(partition_dir):
     raw, ids, sources = {}, set(), {}
     for split in SPLITS:
@@ -52,10 +65,7 @@ def read_partitions(partition_dir):
         contents = path.read_bytes()
         values = [line.strip() for line in contents.decode("utf-8-sig").splitlines() if line.strip()]
         for value in values:
-            if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", value) or value.endswith(".") or ".." in value:
-                raise ValueError(f"Unsafe part ID in {path}: {value!r}")
-            if value.split(".")[0].upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
-                raise ValueError(f"Reserved part ID in {path}: {value!r}")
+            validate_part_id(value, path)
         raw[split] = values
         ids.update(values)
         sources[split] = {"path": str(path.resolve()), "sha256": hashlib.sha256(contents).hexdigest(),
@@ -79,7 +89,7 @@ def member_kind(path, step_prefix=None, label_prefix=None):
     return None
 
 
-def import_member(archive, info, target):
+def import_member(archive, info, target, *, expected_sha256=None):
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_symlink():
@@ -88,6 +98,12 @@ def import_member(archive, info, target):
         actual = digest_file(target)
         if actual["bytes"] != info.file_size or actual["crc32"] != info.CRC:
             raise ValueError(f"Existing file conflicts with archive; preserved: {target}")
+        if expected_sha256 is not None:
+            if actual['sha256'] != expected_sha256:
+                raise ValueError(f"Existing file differs from frozen SHA-256; preserved: {target}")
+            with archive.open(info) as stream:
+                if digest_stream(stream)['sha256'] != expected_sha256:
+                    raise ValueError(f"Archive member differs from frozen SHA-256: {info.filename}")
         return {**actual, "status": "verified_existing"}
     temporary = None
     try:
@@ -104,45 +120,58 @@ def import_member(archive, info, target):
             os.fsync(out.fileno())
         if size != info.file_size or (crc & 0xffffffff) != info.CRC:
             raise ValueError(f"CRC/size validation failed: {info.filename}")
+        sha256 = digest.hexdigest()
+        if expected_sha256 is not None and sha256 != expected_sha256:
+            raise ValueError(f"Archive member differs from frozen SHA-256: {info.filename}")
         # Both operations fail if a target exists: Windows rename has exclusive
         # semantics; POSIX rename overwrites, so use an exclusive link there.
         if os.name == "nt":
             os.rename(temporary, target)
         else:
             os.link(temporary, target)
-        return {"sha256": digest.hexdigest(), "crc32": crc & 0xffffffff,
+        return {"sha256": sha256, "crc32": crc & 0xffffffff,
                 "bytes": size, "status": "extracted"}
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def import_archive(archive_path, output, partition_dir, step_prefix=None, label_prefix=None):
-    archive_path, output = Path(archive_path).resolve(), Path(output).resolve()
-    raw, ids, sources = read_partitions(partition_dir)
-    output.mkdir(parents=True, exist_ok=True)
+def check_output_directories(output):
     for directory in ("steps", "labels"):
         child = output / directory
         if child.is_symlink() or not child.resolve().is_relative_to(output):
             raise ValueError(f"Unsafe output directory: {child}")
+
+
+def selected_archive_members(members, ids, step_prefix=None, label_prefix=None):
+    selected, seen_paths = {}, set()
+    for info in members:
+        path = safe_member(info)
+        if info.is_dir():
+            continue
+        normalized = path.as_posix().casefold()
+        if normalized in seen_paths:
+            raise ValueError(f"Duplicate ZIP member path: {info.filename}")
+        seen_paths.add(normalized)
+        kind = member_kind(path, step_prefix, label_prefix)
+        if kind and path.stem in ids:
+            selected.setdefault((path.stem, kind), []).append(info)
+    return selected
+
+
+def import_archive(archive_path, output, partition_dir, step_prefix=None, label_prefix=None):
+    archive_path, output = Path(archive_path).resolve(), Path(output).resolve()
+    raw, ids, sources = read_partitions(partition_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    check_output_directories(output)
     report = {"schema_version": 1, "archive_path": str(archive_path), "output_root": str(output),
               "partition_sources": sources, "requested_unique_parts": len(ids),
               "crc_scope": "selected STEP/JSON files only; unused graph arrays are not decompressed",
               "archive_sha256": digest_file(archive_path)["sha256"],
               "files": [], "missing": [], "errors": [], "ambiguous": [], "ready": False}
     with zipfile.ZipFile(archive_path) as archive:
-        members, selected, seen_paths = archive.infolist(), {}, set()
-        for info in members:
-            path = safe_member(info)
-            if info.is_dir():
-                continue
-            normalized = path.as_posix().casefold()
-            if normalized in seen_paths:
-                raise ValueError(f"Duplicate ZIP member path: {info.filename}")
-            seen_paths.add(normalized)
-            kind = member_kind(path, step_prefix, label_prefix)
-            if kind and path.stem in ids:
-                selected.setdefault((path.stem, kind), []).append(info)
+        members = archive.infolist()
+        selected = selected_archive_members(members, ids, step_prefix, label_prefix)
         report["archive_member_count"] = len(members)
         report["selected_member_count"] = sum(len(values) for values in selected.values())
         report["selected_uncompressed_bytes"] = sum(info.file_size for values in selected.values() for info in values)

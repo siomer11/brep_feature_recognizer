@@ -9,6 +9,7 @@ from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_Make
 from OCC.Core.BRepFilletAPI import BRepFilletAPI_MakeFillet
 from OCC.Core.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeRevol
 from OCC.Core.Geom import Geom_BezierCurve
+from OCC.Core.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCC.Core.TColgp import TColgp_Array1OfPnt
 from OCC.Core.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt
 
@@ -54,6 +55,54 @@ def test_orthogonal_crossing_joins_both_sides_of_a_split_bore():
     assert sorted((a['diameter_mm'], a['depth_mm'], a['is_through']) for a in params['axes']) == [
         (6., 50., True), (10., 25., True),
     ]
+    small, large = sorted(instances[0]['axis_candidates'], key=lambda c: c['parameters']['diameter_mm'])
+    assert len(small['face_ids']) == 2 and len(large['face_ids']) == 1
+    assert set(small['face_ids']).isdisjoint(large['face_ids'])
+    assert set(small['face_ids'] + large['face_ids']) == set(instances[0]['face_ids'])
+    assert [(c['class_id'], c['parameters']['depth_mm'], c['parameters']['is_through']) for c in (small, large)] == [
+        (FeatureType.THROUGH_HOLE, 50., True), (FeatureType.THROUGH_HOLE, 25., True),
+    ]
+    assert small['evidence']['intersection_wall_face_ids'] == large['face_ids']
+    assert large['evidence']['intersection_wall_face_ids'] == small['face_ids']
+
+
+def test_crossing_branches_separated_by_material_have_distinct_axis_candidates():
+    # Independent coaxial blind holes, each communicating with a different transverse passage.
+    part = stock()
+    for center, direction, radius, depth in (
+        ((0, 0, -1), (0, 0, 1), 4, 10), ((0, 0, 26), (0, 0, -1), 4, 10),
+        ((-26, 0, 4), (1, 0, 0), 2, 52), ((-26, 0, 21), (1, 0, 0), 2, 52),
+    ):
+        part = Generator._cut_tool(part, cylinder(center, direction, radius, depth))
+    systems = recognize_holes(parse(part))
+    candidates = [candidate for system in systems for candidate in system['axis_candidates']]
+    blind = [c for c in candidates if c['class_id'] == FeatureType.FLAT_BLIND_HOLE]
+    assert len(systems) == len(blind) == 2
+    assert len(candidates) == 4
+    assert all(not c['parameters']['is_through'] and c['parameters']['depth_mm'] == 9. for c in blind)
+    assert set(blind[0]['face_ids']).isdisjoint(blind[1]['face_ids'])
+
+
+@pytest.mark.parametrize('island', [False, True], ids=['blind-slot', 'annular-slot-with-inner-drilling'])
+def test_obround_candidate_distinguishes_a_raised_island(island):
+    outer, _ = Generator.make_hole_cutter('obround_slot_hole', 0, 0, 25, 25, dict(radius=6, depth=7))
+    if island:
+        core, _ = Generator.make_hole_cutter('obround_slot_hole', 0, 0, 25, 25, dict(radius=4, depth=15))
+        outer = Generator._cut_tool(outer, core)
+    part = Generator._cut_tool(stock(), outer)
+    if island:
+        part = Generator._cut_tool(part, cylinder((-5, 0, -1), (0, 0, 1), 2, 28))
+    unified = ShapeUpgrade_UnifySameDomain(part, True, True, False)
+    unified.Build()
+    observations = recognize_holes(parse(unified.Shape()))
+    obround, = [h for h in observations if h['class_id'] == FeatureType.OBROUND_SLOT_HOLE]
+    if island:
+        assert obround['axis_candidates'] == []
+        assert obround['evidence']['axis_candidate_exclusion_reason'] == 'annular_slot_floor_with_raised_island'
+        drilled, = [h for h in observations if h['class_id'] == FeatureType.THROUGH_HOLE]
+        assert drilled['parameters']['diameter_mm'] == 4.
+    else:
+        assert 'axis_candidates' not in obround and obround['parameters']['depth_mm'] == 7.
 
 
 @pytest.mark.parametrize('conical_main', [False, True], ids=['cylinder-cone', 'cone-cone'])

@@ -55,6 +55,7 @@ from OCC.Core.GeomAbs import (
 from OCC.Core.gp import gp_Pnt, gp_Vec, gp_Dir, gp_Trsf, gp_Ax1
 from OCC.Core.BRepBuilderAPI import BRepBuilderAPI_Transform
 from OCC.Core.BRepTopAdaptor import BRepTopAdaptor_FClass2d
+from OCC.Core.Precision import precision
 from OCC.Core.gp import gp_Pnt2d
 from OCC.Core.TopAbs import TopAbs_IN, TopAbs_ON
 
@@ -99,19 +100,26 @@ def safe_normalize(v: np.ndarray, eps: float = 1e-12) -> np.ndarray:
     return (v / norm).astype(np.float64)
 
 
+def _bounded_uv_interval(lower: float, upper: float) -> tuple[float, float]:
+    lower_valid = math.isfinite(lower) and not precision.IsInfinite(lower)
+    upper_valid = math.isfinite(upper) and not precision.IsInfinite(upper)
+    if lower_valid and upper_valid:
+        lower, upper = min(lower, upper), max(lower, upper)
+        if upper - lower < 1e-9:
+            upper = lower + max(1.0, math.ulp(lower))
+        return lower, upper
+    if lower_valid:
+        return lower, max(1e4, lower + max(1.0, math.ulp(lower)))
+    if upper_valid:
+        return min(-1e4, upper - max(1.0, math.ulp(upper))), upper
+    return -1e4, 1e4
+
+
 def get_face_uv_bounds(face: TopoDS_Face) -> Tuple[float, float, float, float]:
-    """获取面片的 UV 参数边界 (umin, umax, vmin, vmax)."""
+    """获取有限的 UV 采样范围，保留有效裁剪边界的参数偏移。"""
     umin, umax, vmin, vmax = breptools.UVBounds(face)
-    # 防止无穷参数边界
-    umin = max(float(umin), -1e4)
-    umax = min(float(umax), 1e4)
-    vmin = max(float(vmin), -1e4)
-    vmax = min(float(vmax), 1e4)
-    if abs(umax - umin) < 1e-9:
-        umax = umin + 1.0
-    if abs(vmax - vmin) < 1e-9:
-        vmax = vmin + 1.0
-    return umin, umax, vmin, vmax
+    # Imported analytic surfaces can have large parameter offsets and short trims.
+    return (*_bounded_uv_interval(umin, umax), *_bounded_uv_interval(vmin, vmax))
 
 
 def eval_face_point_and_normal(
@@ -361,7 +369,6 @@ def compute_edge_dihedral_and_convexity(
             u_e, v_e = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
 
         _, n_vec, _, _, _, _ = eval_face_point_and_normal(face, surf, u_e, v_e)
-        _, f_centroid = compute_face_area_and_centroid(face)
         # 构造从共边中点指向面片内部的小步偏移方向
         umin, umax, vmin, vmax = get_face_uv_bounds(face)
         u_c, v_c = 0.5 * (umin + umax), 0.5 * (vmin + vmax)
@@ -369,7 +376,7 @@ def compute_edge_dihedral_and_convexity(
         v_in = v_e + 0.15 * (v_c - v_e)
         p_in = gp_pnt_to_np(surf.Value(u_in, v_in))
         if np.linalg.norm(p_in - p_edge) < 1e-5:
-            p_in = f_centroid
+            _, p_in = compute_face_area_and_centroid(face)
         inward_dir = safe_normalize(p_in - p_edge)
         return n_vec, inward_dir
 

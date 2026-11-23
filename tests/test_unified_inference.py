@@ -62,6 +62,8 @@ def test_unified_disagreement_keeps_query_faces_and_general_category():
     outputs = dict(query_class_logits=class_logits, mask_logits=mask, hole_subtype_logits=subtype_logits)
     instances = decode_predictions(outputs, "unified")
     assert decode_hole_subtype(outputs, 0, 12, set(), .5)["subtype_id"] == HOLE_UNCONFIRMED_ID
+    assert decode_hole_subtype(outputs, 0, 12, set(), .5, supervised_class_ids={10})['status'] == 'subtype_calibration_required'
+    assert decode_hole_subtype(outputs, 0, 12, {0}, .5, supervised_class_ids={0, 10})['status'] == 'uncalibrated_subtype'
 
     _, owners, _ = attach_hole_diagnostics(prep.parsed, instances, outputs, {10}, .5)
     result, = instances

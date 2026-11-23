@@ -1,9 +1,12 @@
+import hashlib
+import json
 import struct
 import zipfile
 
 import pytest
 
 from scripts.import_mfinstseg_archive import import_archive
+from scripts.materialize_mfinstseg_frozen import materialize_frozen_subset
 
 
 def partitions(tmp_path, ids="a\nb\n"):
@@ -95,3 +98,66 @@ def test_geometry_audit_only_parses_selected_and_replacement(monkeypatch):
     assert attempts == len(visited) < len(records)
     assert len(set(visited)) == len(visited)
     assert len(pool) == 99 and excluded[0]["part_id"] == first_choice
+
+
+def frozen_fixture(tmp_path):
+    archive = tmp_path / 'mf.zip'
+    splits = {}
+    with zipfile.ZipFile(archive, 'w') as output:
+        for split, part_id in [('train', 'a'), ('val', 'b'), ('test', 'c')]:
+            step, label = f'STEP-{part_id}'.encode(), f'label-{part_id}'.encode()
+            output.writestr(f'wrapped/steps/{part_id}.step', step)
+            output.writestr(f'wrapped/labels/{part_id}.json', label)
+            splits[split] = [dict(part_id=part_id, step_sha256=hashlib.sha256(step).hexdigest(),
+                                  label_sha256=hashlib.sha256(label).hexdigest(),
+                                  step_path=f'/previous/steps/{part_id}.step',
+                                  label_path=f'/previous/labels/{part_id}.json')]
+        output.writestr('wrapped/steps/additional.step', 'unselected STEP')
+    source = tmp_path / 'frozen.json'
+    source.write_text(json.dumps(dict(source='official_MFInstSeg', data_version='fixture',
+                                      dataset_root='/previous', splits=splits,
+                                      selected_counts=dict(train=1, val=1, test=1))))
+    return source, archive
+
+
+def test_frozen_materialization_preserves_digest_and_reuses_verified_bytes(tmp_path):
+    from src.instances.training import manifest_digest
+
+    source, archive = frozen_fixture(tmp_path)
+    output, audit = tmp_path / 'bundle', tmp_path / 'audit.json'
+    original = source.read_bytes()
+    first = materialize_frozen_subset(source, archive, output, audit)
+    assert first['ready'] and first['extracted_files'] == 6
+    assert not (output / 'steps/additional.step').exists()
+    assert source.read_bytes() == original
+    assert manifest_digest(output / 'manifest.json') == manifest_digest(source)
+
+    relocated = output.rename(tmp_path / 'relocated')
+    manifest = json.loads((relocated / 'manifest.json').read_text(encoding='utf-8'))
+    for record in (record for rows in manifest['splits'].values() for record in rows):
+        for kind in ('step', 'label'):
+            local = relocated / manifest['path_base'] / record[f'{kind}_path']
+            assert hashlib.sha256(local.read_bytes()).hexdigest() == record[f'{kind}_sha256']
+    second = materialize_frozen_subset(source, archive, relocated, audit)
+    assert second['ready'] and second['verified_existing_files'] == 6 and second['extracted_files'] == 0
+    assert first['verified_bytes'] == second['verified_bytes']
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_frozen_sha_mismatch_does_not_publish_a_manifest_or_bad_member(tmp_path, existing):
+    source, archive = frozen_fixture(tmp_path)
+    manifest = json.loads(source.read_text())
+    manifest['splits']['train'][0]['step_sha256'] = '0' * 64
+    source.write_text(json.dumps(manifest))
+    output = tmp_path / 'bundle'
+    target = output / 'steps/a.step'
+    if existing:
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'STEP-a')
+
+    audit = materialize_frozen_subset(source, archive, output)
+    assert not audit['ready'] and audit['errors'][0]['kind'] == 'step'
+    assert 'frozen SHA-256' in audit['errors'][0]['reason']
+    assert not (output / 'manifest.json').exists()
+    assert target.exists() is existing and (not existing or target.read_bytes() == b'STEP-a')
+    assert not list(output.rglob('*.partial'))

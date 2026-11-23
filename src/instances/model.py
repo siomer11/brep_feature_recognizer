@@ -202,12 +202,14 @@ class InstanceRecognizer(TransferRecognizer):
         return out
 
 
-def load_query_initialization(model: InstanceRecognizer, checkpoint: dict) -> dict:
+def load_query_initialization(model: InstanceRecognizer, checkpoint: dict, *, query_resize_seed: int | None = None) -> dict:
     """Initialize unified shared tensors from a compatible fitted query model."""
     config = checkpoint.get("model_config", {})
     if model.variant != "unified" or config.get("variant") != "query" or "model_state_dict" not in checkpoint:
         raise ValueError("Unified initialization requires a query checkpoint with model_config and model_state_dict")
-    if config.get("num_queries", 64) != model.num_queries:
+    source_queries = config.get("num_queries", 64)
+    resize = source_queries != model.num_queries
+    if resize and (query_resize_seed is None or source_queries > model.num_queries):
         raise ValueError("Query checkpoint capacity differs from unified num_queries")
     source_backbone = config.get("backbone_kwargs", {})
     target_backbone = model.config["backbone_kwargs"]
@@ -219,11 +221,23 @@ def load_query_initialization(model: InstanceRecognizer, checkpoint: dict) -> di
     if set(source) != shared_names:
         missing, extra = sorted(shared_names - set(source)), sorted(set(source) - shared_names)
         raise ValueError(f"Incompatible query tensors. Missing: {missing}. Extra: {extra}")
+    query_name = "query_embeddings.weight"
+    source_embedding = source[query_name]
+    if source_embedding.shape != (source_queries, target[query_name].shape[1]):
+        raise ValueError("Source query embeddings do not match the recorded architecture")
+    if resize:
+        generator = torch.Generator(device="cpu").manual_seed(query_resize_seed)
+        new_shape = (model.num_queries - source_queries, source_embedding.shape[1])
+        extra_queries = torch.randn(new_shape, generator=generator, dtype=source_embedding.dtype)
+        source = {**source, query_name: torch.cat((source_embedding.cpu(), extra_queries), dim=0)}
     mismatched = sorted(name for name in shared_names if source[name].shape != target[name].shape)
     if mismatched:
         raise ValueError(f"Incompatible query tensor shapes: {mismatched}")
     model.load_state_dict(source, strict=False)
-    return {"copied_tensor_count": len(shared_names), "new_tensor_names": sorted(new_names)}
+    metadata = {"copied_tensor_count": len(shared_names), "new_tensor_names": sorted(new_names)}
+    if resize:
+        metadata["query_resize"] = {"from": source_queries, "to": model.num_queries, "seed": query_resize_seed}
+    return metadata
 
 
 def required_num_queries(instance_counts, minimum: int = 64) -> int:
