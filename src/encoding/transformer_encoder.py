@@ -55,6 +55,7 @@ class TopologyBiasedMultiHeadAttention(nn.Module):
         x: torch.Tensor,
         spd_matrix: torch.Tensor,
         pair_geo_matrix: torch.Tensor,
+        local_reach: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -80,6 +81,15 @@ class TopologyBiasedMultiHeadAttention(nn.Module):
         b_geo_faces = self.pair_geo_proj(pair_geo_matrix).permute(2, 0, 1)  # (H, M, M)
 
         attn_scores[:, 1:, 1:] = attn_scores[:, 1:, 1:] + b_spd_faces + b_geo_faces
+        if local_reach is not None:
+            # Face heads use either one or three physical hops. CLS reads globally,
+            # but faces do not read CLS and therefore cannot bypass the local mask.
+            half = H // 2
+            heads = torch.arange(H, device=x.device) >= half
+            allowed = torch.ones((H, L, L), device=x.device, dtype=torch.bool)
+            allowed[:, 1:, 0] = False
+            allowed[:, 1:, 1:] = local_reach[heads.long()]
+            attn_scores = attn_scores.masked_fill(~allowed, -torch.inf)
 
         attn_probs = F.softmax(attn_scores, dim=-1)
         attn_probs = self.attn_dropout(attn_probs)
@@ -122,8 +132,9 @@ class TopologyTransformerBlock(nn.Module):
         x: torch.Tensor,
         spd_matrix: torch.Tensor,
         pair_geo_matrix: torch.Tensor,
+        local_reach: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), spd_matrix, pair_geo_matrix)
+        x = x + self.attn(self.norm1(x), spd_matrix, pair_geo_matrix, local_reach)
         x = x + self.ffn(self.norm2(x))
         return x
 
@@ -172,6 +183,7 @@ class TopologyBiasTransformerEncoder(nn.Module):
         node_degrees: torch.Tensor,
         dfs_perm: Optional[torch.Tensor] = None,
         dfs_inv_perm: Optional[torch.Tensor] = None,
+        local_reach: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -194,6 +206,8 @@ class TopologyBiasTransformerEncoder(nn.Module):
             seq_spd = spd_matrix[dfs_perm][:, dfs_perm]
             seq_pair_geo = pair_geo_matrix[dfs_perm][:, dfs_perm]
             seq_deg = node_degrees[dfs_perm]
+            if local_reach is not None:
+                local_reach = local_reach[:, dfs_perm][:, :, dfs_perm]
         else:
             seq_tokens = gat_tokens
             seq_spd = spd_matrix
@@ -210,7 +224,7 @@ class TopologyBiasTransformerEncoder(nn.Module):
 
         x = torch.cat([self.cls_token, seq_tokens], dim=0)  # (M + 1, D)
         for blk in self.blocks:
-            x = blk(x, seq_spd, seq_pair_geo)
+            x = blk(x, seq_spd, seq_pair_geo, local_reach)
 
         x = self.final_norm(x)
         cls_global = x[0]         # (D,)
@@ -240,10 +254,14 @@ class BRepTopologyBackbone(nn.Module):
         dropout: float = 0.1,
         separate_relations: bool = False,
         use_absolute_position: bool = True,
+        multiscale_physical_attention: bool = False,
+        solid_geo_normalization: bool = False,
     ):
         super().__init__()
         self.token_dim = token_dim
         self.separate_relations = separate_relations
+        self.multiscale_physical_attention = multiscale_physical_attention
+        self.solid_geo_normalization = solid_geo_normalization
         self.face_tokenizer = InnovativeFaceTokenizer(token_dim=token_dim)
         self.brep_gat = BrepGAT(
             hidden_dim=token_dim,
@@ -288,6 +306,9 @@ class BRepTopologyBackbone(nn.Module):
             gat_tokens = local + gate * relation
         else:
             gat_tokens = self.brep_gat(face_tokens, edges, attrs)
+        local_reach = None
+        if self.multiscale_physical_attention:
+            local_reach = physical_attention_reach(edges, attrs, len(gat_tokens))
         face_context, cls_global = self.transformer(
             gat_tokens=gat_tokens,
             spd_matrix=aag_inputs["spd_matrix"],
@@ -295,6 +316,7 @@ class BRepTopologyBackbone(nn.Module):
             node_degrees=aag_inputs["node_degrees"],
             dfs_perm=dfs_perm,
             dfs_inv_perm=dfs_inv_perm,
+            local_reach=local_reach,
         )
         return {
             "face_tokens": face_tokens,
@@ -302,3 +324,13 @@ class BRepTopologyBackbone(nn.Module):
             "face_context": face_context,
             "cls_global": cls_global,
         }
+
+
+def physical_attention_reach(edges, attributes, face_count):
+    """Self-inclusive physical neighborhoods, independent of virtual coaxial edges."""
+    physical = edges[:, attributes[:, 0] > .5]
+    one_hop = torch.eye(face_count, device=edges.device)
+    one_hop[physical[0], physical[1]] = 1
+    two_hops = (one_hop @ one_hop > 0).float()
+    three_hops = two_hops @ one_hop > 0
+    return torch.stack((one_hop.bool(), three_hops))

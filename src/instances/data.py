@@ -153,7 +153,7 @@ def validate_face_order(parsed) -> None:
 
 
 def load_instance_sample(step_path: str | Path, label_path: str | Path,
-                         cache_dir: str | Path | None = None) -> dict:
+                         cache_dir: str | Path | None = None, *, solid_geo_normalization=False) -> dict:
     """Load and optionally content-cache one fully validated official sample.
 
     Cache records contain tensors and metadata only. They deliberately do not
@@ -161,11 +161,12 @@ def load_instance_sample(step_path: str | Path, label_path: str | Path,
     """
     import torch
     from src.holes.solids import partition_solids
-    from src.parsing.face_tokenizer import extract_part_preprocessing_inputs
+    from src.parsing.face_tokenizer import extract_part_preprocessing_inputs, solid_normalized_geo
     from src.encoding.aag_builder import CoaxialEnhancedAAGBuilder
     from src.encoding.dfs_linearizer import DegreeHeuristicDFSLinearizer
     step_path, label_path = Path(step_path), Path(label_path)
-    fingerprint = source_fingerprint(step_path, label_path)
+    preprocessing = {"heal_topology": False, "solid_geo_normalization": True} if solid_geo_normalization else None
+    fingerprint = source_fingerprint(step_path, label_path, preprocessing)
     cache_path = Path(cache_dir) / f"{fingerprint}.pt" if cache_dir is not None else None
     if cache_path is not None and cache_path.exists():
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
@@ -182,11 +183,14 @@ def load_instance_sample(step_path: str | Path, label_path: str | Path,
         raise ValueError("STEP and label face counts disagree")
     aag = CoaxialEnhancedAAGBuilder().build(prep.parsed, prep.lrf_list)
     perm, inverse = DegreeHeuristicDFSLinearizer.linearize(aag)
+    owners = partition_solids(prep.parsed)[1]
+    if solid_geo_normalization:
+        prep.geo_features = solid_normalized_geo(prep.parsed, owners)
     sample = {"part_name": step_path.stem, "step_path": str(step_path.resolve()),
               "label_path": str(label_path.resolve()), "data_version": DATA_VERSION,
               "fingerprint": fingerprint, "label_source": record.get("label_source", "MFInstSeg_true_instance_matrix"),
               "face_ids": list(range(prep.parsed.num_faces)), "face_order_verified": True,
-              "solid_owners": partition_solids(prep.parsed)[1],
+              "solid_owners": owners,
               "prep_inputs": prep.to_tensor_dict(), "aag_inputs": aag.to_tensor_dict(),
               "dfs_perm": torch.as_tensor(perm, dtype=torch.long),
               "dfs_inv_perm": torch.as_tensor(inverse, dtype=torch.long),

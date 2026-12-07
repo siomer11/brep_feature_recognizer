@@ -46,10 +46,13 @@ FASTENER = -1
 
 @dataclass(frozen=True)
 class Feature:
-    kind: int
+    kind: int | None
     through: bool
-    thread_status: str
+    thread_status: str | None
     cutters: tuple[str, ...]
+    class_id: int | None = None
+    role: str | None = None
+    parameters: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -251,7 +254,7 @@ def match_roundtrip_faces(original, imported):
     return correspondence
 
 
-def _roundtrip_labels(shape, labels, features, lead, path, scenario, family_id):
+def _roundtrip_labels(shape, labels, features, lead, path, scenario, family_id, *, verify=None):
     if not BRepCheck_Analyzer(shape).IsValid():
         raise ValueError('Invalid geometry before STEP export')
     _write_step(shape, path)
@@ -265,7 +268,7 @@ def _roundtrip_labels(shape, labels, features, lead, path, scenario, family_id):
     fastener_ids = [i for i, value in enumerate(sources) if value == FASTENER]
     if any(owner is None for owner in owners) or len(regions) != (2 if fastener_ids else 1):
         raise ValueError('Ambiguous STEP solid ownership')
-    annotations, threads = [], []
+    annotations, threads, feature_truth = [], [], []
     semantic = [STOCK_ID] * len(sources)
     relation = np.zeros((len(sources), len(sources)), dtype=np.uint8)
     for i, feature in enumerate(features):
@@ -274,35 +277,60 @@ def _roundtrip_labels(shape, labels, features, lead, path, scenario, family_id):
         if len(owner_set) != 1:
             raise ValueError('A generated machining feature lost single-solid ownership')
         owner = owner_set.pop()
+        class_id = feature.class_id if feature.class_id is not None else (1 if feature.through else 12)
         for j in ids:
-            semantic[j] = 1 if feature.through else 12
+            semantic[j] = class_id
         relation[np.ix_(ids, ids)] = 1
-        annotations.append({'subtype_id': feature.kind, 'face_ids': ids, 'source': 'parametric_generator',
-                            'solid_id': owner, 'cutters': list(feature.cutters)})
-        threads.append({'scope': 'instance', 'status': feature.thread_status, 'face_ids': ids, 'solid_id': owner,
-                        'source': 'parametric_generator'})
+        if feature.kind is not None:
+            annotations.append({'subtype_id': feature.kind, 'face_ids': ids, 'source': 'parametric_generator',
+                                'solid_id': owner, 'cutters': list(feature.cutters)})
+        if feature.thread_status is not None:
+            threads.append({'scope': 'instance', 'status': feature.thread_status, 'face_ids': ids, 'solid_id': owner,
+                            'source': 'parametric_generator'})
+        if feature.role is not None:
+            feature_truth.append(dict(feature_id=i, role=feature.role, solid_id=owner, class_id=class_id,
+                                      face_ids=ids, parameters=feature.parameters or {},
+                                      cutters=list(feature.cutters), thread_status=feature.thread_status))
     if fastener_ids:
         owner = owners[fastener_ids[0]]
         if fastener_ids != list(regions[owner].face_ids) or any(item['solid_id'] == owner for item in annotations):
             raise ValueError('Fastener faces overlap a workpiece feature')
+    thread_profiles = {}
     if lead is not None:
-        from src.holes.thread_geometry import detect_external_threads, recognize_modeled_internal_threads
-
-        if fastener_ids:
-            verified = [profile for profile in detect_external_threads(parsed, regions)
-                        if profile['solid_id'] == owners[fastener_ids[0]] and profile['evidence'] == 'modeled_external_thread']
-        else:
-            verified = [item['thread'] for item in recognize_modeled_internal_threads(parsed, regions[0])]
-        if not any(math.isclose(item['lead_mm'], lead, abs_tol=1e-3) for item in verified):
-            raise ValueError('Modeled helix lead did not survive independent round-trip verification')
+        leads = lead if isinstance(lead, dict) else {('external' if fastener_ids else 'internal'): lead}
+        thread_profiles = _verify_thread_leads(parsed, regions, owners, fastener_ids, leads)
     result = {'seg': semantic, 'inst': relation.tolist(), 'hole_subtypes': annotations,
               'label_source': 'parametric_generator', 'thread_truth': threads,
               'assembly_benchmark': {'scenario': scenario, 'family_id': family_id,
                                      'verified_external_fastener_face_ids': fastener_ids,
                                      'designed_helical_lead_mm': lead}}
+    if feature_truth:
+        result['assembly_benchmark'].update(
+            feature_truth=feature_truth,
+            verified_exterior_face_ids=[i for i, source in enumerate(sources) if source is None])
     checked = validate_labels(result)
     attach_hole_subtype_labels(checked['instances'], annotations)
+    if verify is not None:
+        verify(parsed, result, thread_profiles)
     return result, len(regions)
+
+
+def _verify_thread_leads(parsed, regions, owners, fastener_ids, leads):
+    from src.holes.thread_geometry import detect_external_threads, recognize_modeled_internal_threads
+
+    fastener = owners[fastener_ids[0]] if fastener_ids else None
+    verified = {}
+    for scope, lead in leads.items():
+        if scope == 'external':
+            observations = [p for p in detect_external_threads(parsed, regions)
+                            if p['solid_id'] == fastener and p['evidence'] == 'modeled_external_thread']
+        else:
+            observations = [item['thread'] for region in regions if region.solid_id != fastener
+                            for item in recognize_modeled_internal_threads(parsed, region)]
+        verified[scope] = [item for item in observations if math.isclose(item['lead_mm'], lead, abs_tol=1e-3)]
+        if not verified[scope]:
+            raise ValueError(f'Modeled {scope} helix lead did not survive independent round-trip verification')
+    return verified
 
 
 def generate_case(root: Path, scenario: str, family: int, sample: int, seed: int):

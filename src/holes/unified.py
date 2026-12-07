@@ -16,6 +16,12 @@ def hole_geometry_view(rule_holes, instances, predicted_by_face):
         # supplies insufficient evidence for an individual bore.
         for observation in region.get('axis_candidates', [region]):
             members = observation['face_ids']
+            fastener = observation.get('fastener_relation') or region.get('fastener_relation')
+            if fastener and fastener['hole_face_id'] not in members:
+                fastener = None
+            thread = observation.get('thread')
+            if thread is None and fastener and fastener['status'] == 'possible_mating_thread':
+                thread = fastener
             counts = Counter(predicted_by_face[f] for f in members if f in predicted_by_face)
             overlaps = []
             candidate_id = len(candidates)
@@ -34,31 +40,35 @@ def hole_geometry_view(rule_holes, instances, predicted_by_face):
                 subtype_label=observation.get('subtype_label') or category.get('class_cn', '孔型未确认'),
                 parameters=observation['parameters'], evidence=observation['evidence'],
                 method_cn=category.get('method_cn'), face_roles=observation['face_roles'],
-                thread=observation.get('thread'), fastener_relation=observation.get('fastener_relation'),
+                thread=thread, fastener_relation=fastener,
                 query_overlaps=overlaps,
             ))
 
+    aligned = []
+    for candidate in candidates:
+        if len(candidate['query_overlaps']) != 1:
+            continue
+        overlap, = candidate['query_overlaps']
+        index = overlap['instance_id']
+        instance = instances[index]
+        if (instance['class_id'] in (1, 12) and overlap['iou'] >= .5
+                and len(correspondence[index]) == 1 and instance['solid_id'] is not None
+                and instance['solid_id'] == candidate['solid_id']):
+            aligned.append(candidate['candidate_id'])
+    alignment = dict(candidate_count=len(candidates), matched_count=len(aligned), matched_candidate_ids=aligned)
     reason = None
     if candidates and not instances:
         reason = 'no_query_instances'
-    elif candidates and all(instance['class_id'] in (1, 12) for instance in instances):
-        # Suggest the hole-only view only if every round-hole query is unresolved.
-        # Other general features, including polygonal holes, have their own taxonomy.
-        for index, instance in enumerate(instances):
-            matches = correspondence[index]
-            if len(matches) == 1:
-                candidate_id, iou = matches[0]
-                candidate = candidates[candidate_id]
-                if (iou >= .5 and len(candidate['query_overlaps']) == 1
-                        and instance['solid_id'] is not None and instance['solid_id'] == candidate['solid_id']):
-                    break
-        else:
-            reason = 'unresolved_round_hole_masks'
-    return dict(source='brep_geometry', candidates=candidates, suggested=reason is not None, reason=reason)
+    elif candidates and not aligned and all(instance['class_id'] in (1, 12) for instance in instances):
+        # Keep general features in view when the query layer has mixed categories.
+        reason = 'unresolved_round_hole_masks'
+    return dict(source='brep_geometry', candidates=candidates, suggested=reason is not None, reason=reason,
+                alignment=alignment)
 
 
 def attach_hole_diagnostics(parsed, instances, outputs, trained_subtypes, subtype_threshold,
-                            diagnostics=False, solid_partition=None, *, rule_observations=None, supervised_subtypes=()):
+                            diagnostics=False, solid_partition=None, *, rule_observations=None, supervised_subtypes=(),
+                            include_geometry_view=False):
     """Compare masks to fresh or previously measured evidence for this parsed part."""
     if rule_observations is None:
         rule_holes, solids, owners = recognize_hole_assembly(parsed, solid_partition=solid_partition)
@@ -149,8 +159,11 @@ def attach_hole_diagnostics(parsed, instances, outputs, trained_subtypes, subtyp
     counts = Counter(item['solid_id'] for item in instances)
     for solid in solids:
         solid['num_instances'] = counts[solid['solid_id']]
-    if not diagnostics:
+    if not diagnostics and not include_geometry_view:
         return solids, owners, None
+    view = hole_geometry_view(rule_holes, instances, predicted_by_face)
+    if not diagnostics:
+        return solids, owners, (None, None, view)
     summary = dict(
         detected_holes=len(rule_holes),
         subtype_counts=dict(Counter(HOLE_CLASSES[h['class_id']]['en'] for h in rule_holes)),
@@ -159,4 +172,4 @@ def attach_hole_diagnostics(parsed, instances, outputs, trained_subtypes, subtyp
                                             if h.get('fastener_relation'))),
         unmatched_face_ids=sorted(rule_by_face.keys() - predicted_by_face.keys()),
     )
-    return solids, owners, (summary, rule_by_face, hole_geometry_view(rule_holes, instances, predicted_by_face))
+    return solids, owners, (summary, rule_by_face, view)

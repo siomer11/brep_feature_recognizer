@@ -78,9 +78,48 @@
 .detail-row .annotation-panel[open] { padding-bottom: 10px; }
 .detail-row .annotation-panel > summary { font-weight: 600; color: var(--accent); }
 
+.workspace.cad-chat-open { grid-template-columns: 238px minmax(0,1fr) minmax(310px,340px); }
+.cad-chat { display: flex; flex-direction: column; gap: 9px; min-height: 0; min-width: 0; padding: 14px; background: var(--paper); border: 1px solid var(--line); border-radius: 10px; }
+.cad-chat-header, .cad-reference-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.cad-chat-header h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.cad-chat button { font-size: 12px; }
+.cad-current, .cad-chat-provider, .cad-chat-status, .cad-reference p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.cad-chat-provider:empty, .cad-chat-status:empty, .cad-reference p:empty { display: none; }
+.cad-chat-provider[data-state="local_model"] { color: var(--accent); }
+.cad-chat-provider[data-state="unavailable"], .cad-chat-status[data-error] { color: #9a4538; }
+.cad-chat-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+.cad-reference { border: 1px solid var(--line); border-radius: 7px; padding: 6px; }
+.cad-reference-header h3 { font-size: 12px; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
+.cad-reference-viewport { height: 120px; margin-top: 5px; border-radius: 5px; overflow: hidden; background: #eaf0f3; cursor: grab; }
+.cad-reference-viewport canvas { display: block; width: 100%; height: 100%; }
+.cad-chat-log { display: flex; flex: 1 1 auto; flex-direction: column; gap: 12px; min-height: 104px; overflow: auto; padding: 3px; }
+.cad-chat-turn { display: grid; gap: 6px; }
+.cad-chat-turn p { margin: 0; border-radius: 6px; padding: 6px 7px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.55; }
+.cad-chat-turn .question { background: var(--light); }
+.cad-chat-turn .response { background: #f3f6f8; }
+.cad-turn-heading { margin: 0; color: #425b6a; font-size: 11px; font-weight: 600; overflow-wrap: anywhere; }
+.cad-explanation { display: grid; gap: 5px; padding: 7px; border: 1px solid #d5e7e3; border-radius: 6px; background: #f7fbfa; }
+.cad-explanation[data-mode="local_model"] .cad-turn-heading { color: #08645a; }
+.cad-explanation p { padding: 0; }
+.cad-explanation-paragraph { display: grid; gap: 5px; }
+.cad-chat-citations { display: flex; flex-wrap: wrap; gap: 4px; }
+.cad-chat-citations button { padding: 4px 6px; text-align: left; color: #08645a; background: #f4f9f8; }
+.cad-chat-citations button[data-scope="reference"] { color: #334e78; background: #f1f4fa; }
+.cad-chat-citations small { display: block; font-size: 10px; color: #536d76; }
+.cad-chat-prompts { display: flex; flex-wrap: wrap; gap: 5px; }
+.cad-chat-prompts button { padding: 4px 6px; text-align: left; }
+.cad-chat-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 6px; }
+.cad-chat-form textarea { width: 100%; resize: vertical; min-height: 50px; max-height: 140px; padding: 7px; font: inherit; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; }
+.cad-chat-form textarea:focus-visible { outline: 2px solid #50a89e; outline-offset: 2px; }
+
 @media (max-width: 1050px) {
   .workspace { grid-template-columns: 238px minmax(0,1fr); padding: 12px 14px; gap: 10px; }
   .topbar { padding-inline: 14px; }
+}
+@media (max-width: 980px) {
+  .workspace.cad-chat-open { grid-template-columns: 215px minmax(0,1fr); height: auto; }
+  .workspace.cad-chat-open #viewport { flex: none; height: 56vh; }
+  .cad-chat { grid-column: 2; min-height: 320px; max-height: 660px; }
 }
 @media (max-width: 730px) {
   .topbar h1 { font-size: 17px; }
@@ -90,4 +129,6 @@
   .main { min-height: 0; }
   #viewport { flex: none; height: 55vh; min-height: 300px; }
   .detail-row { max-height: none; overflow: visible; }
+  .workspace.cad-chat-open { grid-template-columns: minmax(0,1fr); }
+  .cad-chat { grid-column: 1; }
 }

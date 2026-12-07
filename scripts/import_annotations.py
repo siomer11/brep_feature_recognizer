@@ -5,6 +5,7 @@ truth. Original STEP files and annotations are not modified.
 """
 from pathlib import Path
 import argparse
+from collections import Counter
 import json
 import sys
 from itertools import combinations
@@ -79,6 +80,23 @@ def import_annotations(intake_path, annotation_dir, output, confirm_family_split
     output = Path(output)
     split_records = {'train': [], 'val': [], 'test': []}
     split_names = {'train': 'train', 'dev': 'val', 'val': 'val', 'test': 'test'}
+    cohort = None
+    if intake.get('source') == 'human_reviewed_industrial_intake':
+        from scripts.prepare_reviewed_industrial_cohort import FAMILIES, PARTS, PROTOCOL, TEST_BINS, _size
+
+        selected = intake['selected']
+        families = {split: {row['family_id'] for row in selected if row['annotation_split'] == split}
+                    for split in PARTS}
+        if (intake.get('cohort_protocol') != PROTOCOL or intake.get('formal_evaluation_eligible') is not True
+                or not intake.get('family_review_sha256') or not intake.get('source_inventory_sha256')
+                or Counter(row['annotation_split'] for row in selected) != PARTS
+                or Counter(_size(row) for row in selected if row['annotation_split'] == 'test') != TEST_BINS
+                or any(len(families[split]) < FAMILIES[split] for split in PARTS)
+                or any(row.get('exposure_confirmed') != 'never_used' or row.get('family_review_required') is not False
+                       for row in selected)):
+            raise ValueError('Reviewed cohort differs from its fixed intake protocol')
+        cohort = dict(cohort_protocol=PROTOCOL, intake_manifest_sha256=file_sha256(intake_path),
+                      family_review_sha256=intake['family_review_sha256'])
     for field in ('family_id', 'part_sha256'):
         reservations = {split: set() for split in split_records}
         for entry in intake['selected']:
@@ -87,6 +105,7 @@ def import_annotations(intake_path, annotation_dir, output, confirm_family_split
             raise ValueError(f'{field} leakage between annotation splits')
     (output / 'labels').mkdir(parents=True, exist_ok=True)
     excluded = []
+    support = {split: Counter() for split in split_records}
     for entry in intake['selected']:
         name = entry['source'] + '_' + Path(entry['filename']).stem
         path = Path(annotation_dir) / (name + '.json')
@@ -109,6 +128,14 @@ def import_annotations(intake_path, annotation_dir, output, confirm_family_split
             label_path = output / 'labels' / (name + '.json')
             label_path.write_text(json.dumps(labels, ensure_ascii=False, indent=2), encoding='utf-8')
             split = split_names[entry['annotation_split']]
+            if cohort:
+                roles = labels.get('hole_roles', ())
+                support[split].update(role['role'] for role in roles)
+                branches = Counter(role['solid_id'] for role in roles if role['role'] == 'branch_bore')
+                support[split]['parts_with_multiple_branches'] += int(any(n >= 3 for n in branches.values()))
+                support[split]['separated_pairs'] += sum(row['relation'] == 'separated' for row in labels.get('hole_pairs', ()))
+                support[split]['exterior_reviewed_parts'] += int('confirmed_exterior_fastener_face_ids' in labels)
+                support[split]['reviewed_exterior_faces'] += len(labels.get('confirmed_exterior_fastener_face_ids', ()))
             split_records[split].append(dict(part_id=name, step_path=entry['path'],
                 label_path=str(label_path.resolve()), family_id=entry['family_id'],
                 step_sha256=entry['part_sha256'], label_sha256=file_sha256(label_path),
@@ -116,11 +143,25 @@ def import_annotations(intake_path, annotation_dir, output, confirm_family_split
         except Exception as exc:
             excluded.append(dict(part_id=name, annotation_path=str(path), reason=str(exc)))
     result = dict(schema_version=1, source='human_annotated_industrial', external_evaluation=True,
-                  family_splits_confirmed=confirm_family_splits, splits=split_records, excluded=excluded,
+                  family_splits_confirmed=confirm_family_splits and (cohort is None or not excluded),
+                  splits=split_records, excluded=excluded,
                   ready=bool(split_records['test']) and not excluded,
                   selected_counts={s: len(rows) for s, rows in split_records.items()})
+    if cohort:
+        coverage = []
+        if not excluded:
+            coverage = [key for key in ('main_bore', 'parts_with_multiple_branches', 'separated_pairs', 'reviewed_exterior_faces')
+                        if support['test'][key] == 0]
+            if support['test']['exterior_reviewed_parts'] != len(split_records['test']):
+                coverage.append('explicit_exterior_review_for_each_test_part')
+            if not support['val']['main_bore']:
+                coverage.append('main_bore_in_validation')
+        result.update(cohort, reviewed_support={split: dict(counts) for split, counts in support.items()},
+                      missing_study_coverage=coverage)
+        result['ready'] = result['ready'] and not coverage
     (output / 'manifest.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-    print(json.dumps(dict(selected_counts=result['selected_counts'], excluded=len(excluded), ready=result['ready'])))
+    print(json.dumps(dict(selected_counts=result['selected_counts'], excluded=len(excluded), ready=result['ready'],
+                          missing_study_coverage=result.get('missing_study_coverage', []))))
     return result
 
 

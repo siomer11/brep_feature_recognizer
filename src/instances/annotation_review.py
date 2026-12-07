@@ -59,6 +59,56 @@ def _check_owner(entry, faces, owners):
     return next(iter(actual))
 
 
+def _hole_evidence(data, by_faces, num_faces, owners, confirmed):
+    """Keep optional reviewed roles and relations attached to exact hole masks."""
+    metadata = {}
+    for field in ("hole_roles", "hole_pairs"):
+        if field not in data:
+            continue
+        entries = data[field]
+        if not isinstance(entries, list):
+            raise ValueError(f"{field} must be a list")
+        records, seen = [], set()
+        for entry in entries:
+            if (not isinstance(entry, dict) or not confirmed or entry.get("source") != "human_reviewed"):
+                raise ValueError("Hole roles and pairs require explicit human review provenance")
+            owner = entry.get("solid_id")
+            if type(owner) is not int or owner < 0:
+                raise ValueError("Hole roles and pairs require a STEP solid owner")
+            keys = ("face_ids",) if field == "hole_roles" else ("first_face_ids", "second_face_ids")
+            ends = [_face_set(entry.get(key), num_faces) for key in keys]
+            for faces in ends:
+                if by_faces.get(faces, {}).get("class_id") not in HOLE_PARENT_IDS:
+                    raise ValueError("Hole roles and pairs must identify complete reviewed hole masks")
+                _check_owner(entry, faces, owners)
+            record = dict(solid_id=owner, source="human_reviewed")
+            if field == "hole_roles":
+                role = entry.get("role")
+                if role not in ("main_bore", "branch_bore"):
+                    raise ValueError("Unknown reviewed hole role")
+                identity = ends[0]
+                record.update(face_ids=sorted(ends[0]), role=role)
+            else:
+                first, second = ends
+                relation = entry.get("relation")
+                if first & second or relation not in ("separated", "connected", "unknown"):
+                    raise ValueError("Hole pairs require distinct masks and a supported reviewed relation")
+                raw_evidence = entry.get("evidence_face_ids")
+                evidence = frozenset() if raw_evidence == [] and relation == "unknown" else (
+                    _face_set(raw_evidence, num_faces))
+                if evidence:
+                    _check_owner(entry, evidence, owners)
+                identity = frozenset(ends)
+                record.update(first_face_ids=sorted(first), second_face_ids=sorted(second),
+                              evidence_face_ids=sorted(evidence), relation=relation)
+            if identity in seen:
+                raise ValueError("Duplicate reviewed hole role or pair")
+            seen.add(identity)
+            records.append(record)
+        metadata[field] = records
+    return metadata
+
+
 def normalize_review(data, instances, num_faces, *, owners=None, trusted=False):
     """Validate optional extensions without inferring review status from the shape."""
     by_faces = {frozenset(instance["face_ids"]): instance for instance in instances}
@@ -130,7 +180,7 @@ def normalize_review(data, instances, num_faces, *, owners=None, trusted=False):
                 raise ValueError("Duplicate review label on the same face set")
             used.add(key)
             metadata[field].append(record)
-    return metadata
+    return {**metadata, **_hole_evidence(data, by_faces, num_faces, owners, confirmed)}
 
 
 def validate_instance_owners(instances, owners):

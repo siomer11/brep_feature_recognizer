@@ -37,11 +37,26 @@ def assembly_challenge_metrics(per_part, labels_by_part):
         counts['fastener_faces_predicted_as_hole'] = len(fastener_faces & predicted_faces)
         counts['fastener_parts_with_hole_false_positive'] += bool(fastener_faces & predicted_faces)
         counts['parts_with_verified_fastener_faces'] += bool(fastener_faces)
+        if 'feature_truth' in evidence:
+            exterior = set(evidence['verified_exterior_face_ids'])
+            all_predicted_faces = {face for row in part['predictions'] for face in row['face_ids']}
+            main_bores = {frozenset(item['face_ids']) for item in evidence['feature_truth']
+                          if item['role'] == 'main_bore'}
+            counts['verified_exterior_faces'] = len(exterior)
+            counts['exterior_faces_predicted_as_feature'] = len(exterior & all_predicted_faces)
+            counts['exterior_faces_predicted_as_hole'] = len(exterior & predicted_faces)
+            counts['main_bores'] = len(main_bores)
+            counts['main_bores_matched'] = sum(frozenset(truth[i]['face_ids']) in main_bores for i in matched)
         for result in (totals['all'], totals[evidence['scenario']]):
             result.update(counts)
     return {name: {**counts,
                   'negative_hole_thread_fp_rate': (counts['negative_holes_with_thread_false_positive'] / counts['negative_holes']
                                                      if counts['negative_holes'] else None),
                   'fastener_face_hole_fp_rate': (counts['fastener_faces_predicted_as_hole'] / counts['verified_fastener_faces']
-                                                 if counts['verified_fastener_faces'] else None)}
+                                                 if counts['verified_fastener_faces'] else None),
+                  **({'exterior_feature_fp_rate': counts['exterior_faces_predicted_as_feature'] / counts['verified_exterior_faces'],
+                      'exterior_hole_fp_rate': counts['exterior_faces_predicted_as_hole'] / counts['verified_exterior_faces']}
+                     if counts['verified_exterior_faces'] else {}),
+                  **({'main_bore_recall_50': counts['main_bores_matched'] / counts['main_bores']}
+                     if counts['main_bores'] else {})}
             for name, counts in totals.items()}

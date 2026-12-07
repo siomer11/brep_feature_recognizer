@@ -17,6 +17,7 @@ from src.encoding.aag_builder import CoaxialEnhancedAAGBuilder
 from src.encoding.dfs_linearizer import DegreeHeuristicDFSLinearizer
 from src.encoding.transformer_encoder import BRepTopologyBackbone
 from src.parsing.face_tokenizer import extract_part_preprocessing_inputs
+from src.semantics.graph import build_semantic_graph
 
 
 def color_for(index, stock=False):
@@ -96,8 +97,14 @@ def normalize_ground_truth(data, n, sha256, owners=None):
     """Accept human face-set annotations; never fill missing labels from predictions."""
     from src.instances.data import decode_instance_matrix
     from src.instances.annotation_review import normalize_annotation_provenance, normalize_review, validate_instance_owners
-    if data.get("part_sha256") and data["part_sha256"] != sha256:
+    if not isinstance(data, dict):
+        raise ValueError("Ground truth must be a JSON object")
+    part_sha256 = data.get("part_sha256")
+    # A normalized overlay identifies the displayed STEP and retains the original binding separately.
+    source_part_sha256 = data.get("source_part_sha256", part_sha256)
+    if part_sha256 not in (None, "", sha256) or source_part_sha256 not in (None, "", part_sha256):
         raise ValueError("Ground truth belongs to a different STEP file")
+    step_sha256_verified = source_part_sha256 == sha256
     labels = data.get("semantic_labels", data.get("seg"))
     if isinstance(labels, dict):
         if set(labels) != {str(i) for i in range(n)}:
@@ -142,12 +149,13 @@ def normalize_ground_truth(data, n, sha256, owners=None):
     complete = not ignored and not unlabeled
     review = normalize_review(data, result, n, owners=owners)
     review.update(normalize_annotation_provenance(data, labels, ignored))
-    if review['review_confirmed'] and (not complete or data.get('part_sha256') != sha256):
+    if review['review_confirmed'] and (not complete or not step_sha256_verified):
         raise ValueError('Review confirmation requires a complete annotation bound to the STEP SHA256')
     if review['review_confirmed'] and owners is not None:
         validate_instance_owners(result, owners)
     return dict(semantic_labels=labels, instances=result, ignored_face_ids=ignored,
-                unlabeled_face_ids=unlabeled, part_sha256=sha256, complete=complete, **review)
+                unlabeled_face_ids=unlabeled, part_sha256=sha256, source_part_sha256=source_part_sha256 or None,
+                step_sha256_verified=step_sha256_verified, complete=complete, **review)
 
 
 def physical_face_pairs(parsed):
@@ -253,7 +261,7 @@ def _is_fully_owned_single_solid(partition):
 
 
 class InferenceEngine:
-    def __init__(self, checkpoint, device=None, model_variant="auto", assembly_scope="whole", *,
+    def __init__(self, checkpoint, device=None, model_variant="auto", assembly_scope=None, *,
                  direct_local_graph=False, fast_face_preprocessing=False):
         from src.instances.model import InstanceRecognizer, TransferRecognizer
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -267,11 +275,14 @@ class InferenceEngine:
                 raise ValueError("unified requires a unified or query checkpoint")
             raise ValueError(f"Checkpoint is {trained_variant}; requested {model_variant}")
         self.model_variant = "unified" if query_bootstrap else trained_variant
-        self.assembly_scope = _assembly_scope(assembly_scope, self.model_variant)
+        training_scope = state.get("assembly_scope")
+        self.training_assembly_scope = "whole" if training_scope is None else training_scope
+        self.assembly_scope = _assembly_scope(
+            self.training_assembly_scope if assembly_scope is None else assembly_scope, self.model_variant)
         self.direct_local_graph = direct_local_graph
         self.fast_face_preprocessing = fast_face_preprocessing
-        if direct_local_graph or fast_face_preprocessing:
-            _assembly_scope('solid', self.model_variant)
+        if (direct_local_graph or fast_face_preprocessing) and self.assembly_scope != 'solid':
+            raise ValueError("Direct local graphs and fast face preprocessing require solid assembly scope")
         if query_bootstrap:
             self.config.update(variant="unified", use_geometry=False, hole_subtypes=False)
         if self.model_variant == "semantic":
@@ -282,7 +293,6 @@ class InferenceEngine:
         self.model.to(self.device).eval()
         self.ckpt_name = checkpoint.name
         self.val_f1 = state.get("best_val_macro_f1")
-        self.training_assembly_scope = state.get("assembly_scope", "whole")
         self.provenance = state.get("provenance", {"status": "legacy_checkpoint_unverified_training_lineage"})
         self.thresholds = dict(state.get("thresholds", {"score_threshold": 0.5, "mask_threshold": 0.5}))
         if self.model_variant == "unified":
@@ -327,6 +337,11 @@ class InferenceEngine:
 
             regions, owners = partition_solids(parsed)
             partition = (tuple(regions), tuple(owners))
+        if self.config.get('backbone_kwargs', {}).get('solid_geo_normalization', False):
+            from src.holes.solids import partition_solids
+            from src.parsing.face_tokenizer import solid_normalized_geo
+
+            prep.geo_features = solid_normalized_geo(parsed, partition[1] if partition else partition_solids(parsed)[1])
         before_graph = time.perf_counter()
         timings = dict(parse_ms=(after_parse-start)*1000, face_features_ms=(after_features-after_parse)*1000,
                        partition_ms=(before_graph-after_features)*1000)
@@ -514,6 +529,7 @@ class InferenceEngine:
                 diagnostics=diagnostics, solid_partition=partition,
                 supervised_subtypes=self.unified_capabilities['trained_subtype_ids'],
                 rule_observations=measured_rules.observations if measured_rules is not None else None,
+                include_geometry_view=True,
             )
         after_rules = time.perf_counter()
         assignment = {}
@@ -630,11 +646,14 @@ class InferenceEngine:
             draft = (bool(gt.get("provisional_face_sources"))
                      or "review_confirmed" in ground_truth and not gt["review_confirmed"]
                      or ground_truth.get("annotation_status") == "human_draft_requires_review")
-            if gt["complete"] and not draft:
+            if not gt["step_sha256_verified"]:
+                result["evaluation_status"] = "unbound_annotation_not_scored"
+            elif gt["complete"] and not draft:
                 result["errors"] = evaluate_instances(instances, gt["instances"], len(faces))
             else:
                 result["evaluation_status"] = ("draft_annotation_not_scored" if gt["complete"]
                                                else "incomplete_annotation_not_scored")
+        result['semantic_graph'] = build_semantic_graph(result, rule_trace[2] if unified else None)
         scope_end = time.perf_counter()
         if unified:
             result['timings'] = dict(prepared.timings, model_decode_ms=(after_model-model_start)*1000,
@@ -727,16 +746,19 @@ class HoleInferenceEngine:
             trace['hole_edges'] = [(i, j) for i, j in physical_pairs
                                    if i in assignment and assignment[i] is assignment.get(j)]
             result['diagnostics'] = dict(trace, encoding_kind='geometry_topology', embedding_similarity={})
+        from src.holes.unified import hole_geometry_view
+
+        result['semantic_graph'] = build_semantic_graph(result, hole_geometry_view(instances, [], {}))
         attach_timings(result, start, after_parse, after_graph, after_model)
         return result
 
 
-def create_inference_engine(checkpoint=None, device=None, model_variant="auto", assembly_scope="whole", *,
+def create_inference_engine(checkpoint=None, device=None, model_variant="auto", assembly_scope=None, *,
                             direct_local_graph=False, fast_face_preprocessing=False):
     if model_variant != 'hole' and checkpoint is None:
         raise ValueError('A checkpoint is required for the neural inference modes')
     if model_variant == 'hole':
-        _assembly_scope(assembly_scope, model_variant)
+        _assembly_scope('whole' if assembly_scope is None else assembly_scope, model_variant)
         if direct_local_graph or fast_face_preprocessing:
             _assembly_scope('solid', model_variant)
         return HoleInferenceEngine(device=device)
@@ -744,7 +766,7 @@ def create_inference_engine(checkpoint=None, device=None, model_variant="auto", 
                            direct_local_graph=direct_local_graph, fast_face_preprocessing=fast_face_preprocessing)
 
 
-def infer_part(step_path, checkpoint=None, model_variant="auto", diagnostics=False, *, assembly_scope='whole',
+def infer_part(step_path, checkpoint=None, model_variant="auto", diagnostics=False, *, assembly_scope=None,
                direct_local_graph=False, fast_face_preprocessing=False, **kwargs):
     engine = create_inference_engine(checkpoint, model_variant=model_variant, assembly_scope=assembly_scope,
                                      direct_local_graph=direct_local_graph, fast_face_preprocessing=fast_face_preprocessing)

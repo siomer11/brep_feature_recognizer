@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 
+from src.holes.crosswalk import HOLE_PARENT_IDS
 from .model import UNKNOWN_HOLE_SUBTYPE_ID
 
 
@@ -65,6 +66,33 @@ def hungarian_match(class_logits, mask_logits, target_classes, target_masks):
     )
 
 
+def _hole_merge_penalty(matched_logits, gt_ids, classes, masks, reviewed_pairs=None):
+    """Penalize each matched hole query on its most strongly predicted other hole."""
+    hole_classes = classes.new_tensor(sorted(HOLE_PARENT_IDS))
+    holes = (classes[:, None] == hole_classes).any(dim=1)
+    distinct = gt_ids[:, None] != torch.arange(len(classes), device=classes.device)
+    competitors = holes[gt_ids, None] & holes[None, :] & distinct
+    if reviewed_pairs is not None:
+        if not reviewed_pairs:
+            return matched_logits.sum() * 0.0
+        pairs = torch.as_tensor(reviewed_pairs, dtype=torch.long, device=classes.device)
+        reviewed = torch.zeros((len(classes), len(classes)), dtype=torch.bool, device=classes.device)
+        reviewed[pairs[:, 0], pairs[:, 1]] = True
+        reviewed[pairs[:, 1], pairs[:, 0]] = True
+        competitors &= reviewed[gt_ids]
+    # Normalize per target instance so a small hole is not diluted by stock or an adjacent large hole.
+    leak = (F.softplus(matched_logits.float()) @ masks.T) / masks.sum(dim=1).clamp_min(1.0)
+    worst = leak.masked_fill(~competitors, 0.0).amax(dim=1)
+    eligible = competitors.any(dim=1)
+    if reviewed_pairs is not None:
+        own = masks[gt_ids]
+        # Balance the negative term per instance so reducing a valid hole mask
+        # cannot substitute for distinguishing it from its reviewed neighbor.
+        own_loss = (F.softplus(-matched_logits.float()) * own).sum(dim=1) / own.sum(dim=1).clamp_min(1.0)
+        worst = worst + own_loss * eligible
+    return worst.sum() / eligible.sum().clamp_min(1)
+
+
 def instance_loss(
     outputs,
     semantic_labels,
@@ -78,6 +106,8 @@ def instance_loss(
     query_dice_weight=5.0,
     no_object_weight=0.1,
     hole_subtype_weight=1.0,
+    hole_separation_weight=0.0,
+    reviewed_hole_pairs=None,
 ):
     """Loss for a single part. Every returned component retains its gradient.
 
@@ -86,6 +116,9 @@ def instance_loss(
     every query as no_object. ``boundary_logits`` use 1 = different instance.
     Set ``hole_subtype_id`` only on instances with trusted subtype supervision.
     Omitting the field leaves that matched query outside the subtype loss.
+    The optional separation loss uses distinct annotated hole instances, including
+    instances with disconnected face sets. Reviewed pairs, when provided, are
+    zero-based positions in ``instances`` and restrict the loss to those pairs.
     """
     logits = outputs["semantic_logits"]
     labels = torch.as_tensor(semantic_labels, dtype=torch.long, device=logits.device)
@@ -94,6 +127,8 @@ def instance_loss(
     semantic = F.cross_entropy(logits, labels)
     zero = logits.sum() * 0.0
     result = {"semantic": semantic, "boundary": zero, "query_class": zero, "mask_bce": zero, "mask_dice": zero}
+    if hole_separation_weight:
+        result["hole_separation"] = zero
     subtype_logits = outputs.get("hole_subtype_logits")
     if subtype_logits is not None:
         if subtype_logits.shape != (len(outputs["query_class_logits"]), UNKNOWN_HOLE_SUBTYPE_ID + 1):
@@ -143,6 +178,9 @@ def instance_loss(
                     1.0 - (2.0 * (probabilities * matched_masks).sum(-1) + 1.0)
                     / (probabilities.sum(-1) + matched_masks.sum(-1) + 1.0)
                 ).mean()
+                if hole_separation_weight:
+                    result["hole_separation"] = _hole_merge_penalty(
+                        matched_logits, gt_ids, classes, masks, reviewed_hole_pairs)
                 if subtype_logits is not None:
                     subtype_queries, subtype_targets = [], []
                     for query_id, gt_id in zip(query_ids.tolist(), gt_ids.tolist()):
@@ -170,4 +208,6 @@ def instance_loss(
     )
     if subtype_logits is not None:
         result["total"] = result["total"] + hole_subtype_weight * result["hole_subtype"]
+    if hole_separation_weight:
+        result["total"] = result["total"] + hole_separation_weight * result["hole_separation"]
     return result

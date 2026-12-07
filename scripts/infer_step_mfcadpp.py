@@ -13,8 +13,8 @@ def main():
     ap.add_argument('--ckpt')
     ap.add_argument('--output', '-o')
     ap.add_argument('--model-variant', choices=['auto', 'semantic', 'boundary', 'query', 'hole', 'unified'], default='auto')
-    ap.add_argument('--assembly-scope', choices=['whole', 'solid'], default='whole',
-                    help='Unified recognition scope')
+    ap.add_argument('--assembly-scope', choices=['whole', 'solid'],
+                    help='Override the checkpoint assembly scope (legacy default: whole)')
     ap.add_argument('--direct-local-graph', action='store_true', help='Build only the AAGs needed by solid scope')
     ap.add_argument('--fast-face-preprocessing', action='store_true', help='Use conservative FoV ray bounds in solid scope')
     ap.add_argument('--diagnostics', action='store_true')
@@ -24,12 +24,13 @@ def main():
     args = ap.parse_args()
     if args.model_variant == 'unified' and not args.ckpt:
         ap.error('unified requires --ckpt with a unified checkpoint or a query checkpoint')
-    if (args.direct_local_graph or args.fast_face_preprocessing) and args.assembly_scope != 'solid':
-        ap.error('--direct-local-graph and --fast-face-preprocessing require --assembly-scope solid')
-    engine = create_inference_engine(args.ckpt or ROOT/'checkpoints/mfcadpp_full3000_best.pt',
-                                     args.device, args.model_variant, assembly_scope=args.assembly_scope,
-                                     direct_local_graph=args.direct_local_graph,
-                                     fast_face_preprocessing=args.fast_face_preprocessing)
+    try:
+        engine = create_inference_engine(args.ckpt or ROOT/'checkpoints/mfcadpp_full3000_best.pt',
+                                         args.device, args.model_variant, assembly_scope=args.assembly_scope,
+                                         direct_local_graph=args.direct_local_graph,
+                                         fast_face_preprocessing=args.fast_face_preprocessing)
+    except ValueError as exc:
+        ap.error(str(exc))
     gt = json.loads(Path(args.ground_truth).read_text(encoding='utf-8')) if args.ground_truth else None
     result = engine.infer_part(args.input, args.diagnostics, args.mesh, gt)
     if args.output:
@@ -41,6 +42,8 @@ def main():
         keys += ['num_holes', 'method_groups']
     if result['model_variant'] == 'unified':
         keys += ['assembly_scope', 'graph_origin', 'face_preprocessing_backend', 'capabilities']
+    if gt is not None and 'evaluation_status' in result:
+        keys.append('evaluation_status')
     print(json.dumps({k: result[k] for k in keys}, ensure_ascii=False, indent=2))
     if args.model_variant != 'hole':
         print(f"Instances: {len(result['instances'])}")

@@ -21,8 +21,12 @@ from urllib.parse import unquote, urlsplit
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_ROOT = PROJECT_ROOT / "web"
 MAX_UPLOAD_BYTES = 64 * 1024 * 1024
+MAX_CAD_CHAT_BYTES = 16 * 1024
 INDUSTRIAL_MANIFEST = PROJECT_ROOT / "outputs" / "industrial" / "manifest.json"
 ANNOTATION_ROOT = PROJECT_ROOT / "outputs" / "industrial" / "annotations"
+DEFAULT_UNIFIED_CHECKPOINT = Path("outputs/cad_4090_reports/weight_search_18000/best.pt")
+DEFAULT_UNIFIED_CHECKPOINT_SHA256 = "721ffceda0984d69249f99180df0ef6721de2875cfa1d09da8cf1248709b1910"
+DEFAULT_SEMANTIC_CHECKPOINT = Path("checkpoints/mfcadpp_full3000_best.pt")
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -207,6 +211,7 @@ def annotation_candidate(identifier: str, manifest_path=None) -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     engine: Any = None
+    checkpoint_profile = None
     inference_lock = threading.Lock()
     preprocessing_cache = None
     rule_cache = None
@@ -214,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
     annotation_preview_default = False
     annotation_preview_cache = None
     annotation_preview_disk_cache = None
+    cad_chat_service = None
+    agent_workspace = None
 
     def log_message(self, *_args):
         pass
@@ -232,6 +239,46 @@ class Handler(BaseHTTPRequestHandler):
             self._send(403, {"error": "标注队列只接受同源页面请求"})
             return False
         return True
+
+    def _send_inference_result(self, result):
+        if self.cad_chat_service is not None:
+            snapshot_id = self.cad_chat_service.register_result(result)
+            if snapshot_id is not None:
+                result['cad_chat_snapshot_id'] = snapshot_id
+        self._send(200, result)
+
+    def _handle_cad_chat(self):
+        from src.cad_chat import CadChatError
+
+        if self.cad_chat_service is None:
+            self._send(404, {'error': '当前工作台未启用模型对话。'})
+            return
+        host = self.headers.get('Host', '')
+        hostname = host.partition(':')[0]
+        origin = self.headers.get('Origin')
+        if (hostname not in ('localhost', '127.0.0.1')
+                or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                or not ipaddress.ip_address(self.server.server_address[0]).is_loopback
+                or origin and origin != 'http://' + host):
+            self._send(403, {'error': '模型对话只接受回环地址上的同源请求。'})
+            return
+        if self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+            self._send(415, {'error': '请使用 JSON 提交对话请求。'})
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= MAX_CAD_CHAT_BYTES:
+                self._send(413, {'error': '对话请求超过允许大小，或内容为空。'})
+                return
+            content = self.rfile.read(length)
+            if len(content) != length:
+                raise ValueError('incomplete request')
+            request = json.loads(content.decode('utf-8'))
+            self._send(200, self.cad_chat_service.ask(request))
+        except (ValueError, UnicodeError):
+            self._send(400, {'error': '对话请求必须是有效的 UTF-8 JSON。'})
+        except CadChatError as exc:
+            self._send(exc.status, {'error': str(exc), 'code': exc.code})
 
     def _send(self, status: int, body: bytes | str | dict, content_type: str | None = None):
         start = None
@@ -256,6 +303,18 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path in ("/", "/index.html"):
             self._send(200, (WEB_ROOT / "index.html").read_bytes(), "text/html; charset=utf-8")
+        elif path in ('/workspace', '/workspace/'):
+            if self.agent_workspace is None:
+                self._send(404, {'error': '如需 Agent 工作区，请用回环地址启动统一识别，并指定 --agent-workspace-dir。'})
+            else:
+                from src.agent_http import local_access
+
+                if local_access(self):
+                    self._send(200, (WEB_ROOT / 'workspace.html').read_bytes(), 'text/html; charset=utf-8')
+        elif path.startswith('/api/agent/'):
+            from src.agent_http import handle_agent_api
+
+            handle_agent_api(self, parse_upload, 'GET')
         elif path == "/api/model":
             hole_mode = self.engine.model_variant == "hole"
             metadata = {
@@ -264,10 +323,18 @@ class Handler(BaseHTTPRequestHandler):
                 "device": str(self.engine.device),
                 "model_variant": self.engine.model_variant,
                 "annotation_preview_default": self.annotation_preview_default,
+                "agent_workspace": self.agent_workspace is not None,
                 "taxonomy": self.engine.taxonomy if hole_mode else json.loads(
                     (WEB_ROOT / "taxonomy.json").read_text(encoding="utf-8-sig")),
                 "methods": self.engine.methods if hole_mode else [],
             }
+            if self.checkpoint_profile is not None:
+                metadata['checkpoint_profile'] = self.checkpoint_profile
+            if self.agent_workspace is not None:
+                from src.agent_http import is_local_request
+
+                if is_local_request(self):
+                    metadata['agent_workspace_storage'] = str(self.agent_workspace.root)
             if self.engine.model_variant == "unified":
                 metadata.update(hole_subtypes=self.engine.hole_subtypes,
                                 hole_crosswalk=self.engine.hole_crosswalk,
@@ -275,6 +342,8 @@ class Handler(BaseHTTPRequestHandler):
                                 assembly_scope=getattr(self.engine, "assembly_scope", "whole"),
                                 direct_local_graph=getattr(self.engine, "direct_local_graph", False),
                                 fast_face_preprocessing=getattr(self.engine, "fast_face_preprocessing", False))
+            if self.cad_chat_service is not None:
+                metadata['cad_chat'] = {'enabled': True, 'model': self.cad_chat_service.planner.model}
             self._send(200, metadata)
         elif path == "/api/annotation-schema":
             if self._local_queue_access():
@@ -292,6 +361,7 @@ class Handler(BaseHTTPRequestHandler):
                     "provisional_faces": item["provisional_faces"],
                     "background_placeholders": item["background_placeholders"],
                     "selection_reason": item.get("selection_reason"),
+                    "blind_review": item.get("blind_review") is True,
                 } for item in annotation_candidates(self.annotation_manifest)]})
             except (ValueError, OSError) as exc:
                 self._send(400, {"error": str(exc)})
@@ -309,6 +379,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if path.startswith('/api/agent/'):
+            from src.agent_http import handle_agent_api
+
+            handle_agent_api(self, parse_upload, 'POST')
+            return
+        if path == '/api/cad-chat':
+            self._handle_cad_chat()
+            return
         queue_route = path in ("/api/annotation-queue/infer", "/api/annotation-queue/save",
                                "/api/annotation-queue/face-geometry")
         if path != "/api/infer" and not queue_route:
@@ -409,17 +487,28 @@ class Handler(BaseHTTPRequestHandler):
                     preview = request.get("preview_only", self.annotation_preview_default)
                     if type(preview) is not bool:
                         raise ValueError("preview_only 必须为布尔值")
+                    blind_review = item.get('blind_review') is True
+                    if blind_review and request.get('preview_only') is False:
+                        self._send(403, {"error": "锁定测试件仅开放盲标预览。"})
+                        return
                     result = run_upload(self.engine, self.inference_lock, item["filename"], item["payload"], truth,
-                                        preprocessing_cache=self.preprocessing_cache, preview_only=preview,
+                                        preprocessing_cache=self.preprocessing_cache, preview_only=preview or blind_review,
                                         preview_cache=self.annotation_preview_cache,
                                         preview_disk_cache=self.annotation_preview_disk_cache, rule_cache=self.rule_cache)
                     result["annotation_queue"] = {"id": item["id"], "source": item["source"],
-                                                  "split": item["annotation_split"], "revision": revision}
-                    self._send(200, result)
+                                                  "split": item["annotation_split"], "revision": revision,
+                                                  "blind_review": blind_review}
+                    self._send_inference_result(result)
                 return
             filename, payload, truth = parse_upload(body, self.headers.get("Content-Type", ""))
-            self._send(200, run_upload(self.engine, self.inference_lock, filename, payload, truth,
-                                       preprocessing_cache=self.preprocessing_cache, rule_cache=self.rule_cache))
+            if self.annotation_manifest is not None:
+                entries, _, _ = annotation_intake(self.annotation_manifest)
+                digest = hashlib.sha256(payload).hexdigest()
+                if any(item.get('blind_review') is True and item['part_sha256'] == digest for item in entries):
+                    self._send(403, {"error": "锁定测试件请从盲标队列打开。"})
+                    return
+            self._send_inference_result(run_upload(self.engine, self.inference_lock, filename, payload, truth,
+                                                   preprocessing_cache=self.preprocessing_cache, rule_cache=self.rule_cache))
         except (ValueError, UnicodeError) as exc:
             self._send(400, {"error": str(exc)})
         except Exception as exc:
@@ -428,13 +517,47 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": str(exc)})
 
 
+def create_agent_workspace(handler, root, checkpoint):
+    from src.agent_integration import make_agent_executor, make_draft_validator, recognition_fingerprint
+    from src.agent_workspace import AgentWorkspace
+
+    def available(part):
+        entries, _, _ = annotation_intake(handler.annotation_manifest)
+        return not any(entry.get('blind_review') is True and entry['part_sha256'] == part['part_sha256']
+                       for entry in entries)
+
+    def reviewed_annotation(part):
+        entries, sources, annotations = annotation_intake(handler.annotation_manifest)
+        matching = next((entry for entry in entries if entry['part_sha256'] == part['part_sha256']), None)
+        if matching is None:
+            return None
+        entry = resolve_annotation_entry(matching, sources, annotations)
+        draft, _ = annotation_snapshot(entry['annotation_path'])
+        return draft
+
+    def infer(filename, payload):
+        return run_upload(handler.engine, handler.inference_lock, filename, payload,
+                          preprocessing_cache=handler.preprocessing_cache, rule_cache=handler.rule_cache)
+
+    chat = handler.cad_chat_service
+    executor = make_agent_executor(infer, reviewed_annotation, chat.planner, chat.planner_lock) if chat else (
+        make_agent_executor(infer, reviewed_annotation))
+    return AgentWorkspace(root, executor,
+                          model_fingerprint=recognition_fingerprint(handler.engine, checkpoint),
+                          validate_draft=make_draft_validator(reviewed_annotation), access_part=available)
+
+
 def main():
+    from src.cad_chat import DEFAULT_MODEL, DEFAULT_PORT, DEFAULT_TIMEOUT_SECONDS, CadChatService, OllamaPlanner
+
     parser = argparse.ArgumentParser(description="B-Rep 实例识别、阶段诊断与人工标注")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8081)
-    parser.add_argument("--ckpt")
-    parser.add_argument("--model-variant", choices=("auto", "semantic", "boundary", "query", "hole", "unified"), default="auto")
-    parser.add_argument("--assembly-scope", choices=("whole", "solid"), default="whole")
+    parser.add_argument("--ckpt", type=Path, help="Use an explicit checkpoint file")
+    parser.add_argument("--model-variant", choices=("auto", "semantic", "boundary", "query", "hole", "unified"),
+                        default="unified", help="Default: unified. Use hole for checkpoint-free geometry recognition")
+    parser.add_argument("--assembly-scope", choices=("whole", "solid"),
+                        help="Default: the checkpoint's training scope")
     parser.add_argument("--direct-local-graph", action="store_true",
                         help="Build only the AAGs needed by solid scope")
     parser.add_argument("--fast-face-preprocessing", action="store_true",
@@ -445,36 +568,90 @@ def main():
     parser.add_argument("--annotation-manifest", type=Path, help="Local reviewed-source annotation intake manifest")
     parser.add_argument("--annotation-preview", action="store_true", help="Open queue drafts without running model inference")
     parser.add_argument("--annotation-geometry-cache", type=Path, help="Persist queue preview meshes by STEP digest")
+    parser.add_argument('--agent-workspace-dir', type=Path,
+                        help='Enable the local Agent workspace and select its project and task storage directory')
+    parser.add_argument('--cad-chat', action='store_true', help='Enable local Ollama chat for unified recognition')
+    parser.add_argument('--cad-chat-model', default=DEFAULT_MODEL, help='Local Ollama model tag')
+    parser.add_argument('--cad-chat-port', type=int, default=DEFAULT_PORT, help='Ollama port on 127.0.0.1')
+    parser.add_argument('--cad-chat-timeout', type=int, default=DEFAULT_TIMEOUT_SECONDS,
+                        help='Seconds to wait for the local Ollama response')
     args = parser.parse_args()
-    if args.model_variant == "unified" and not args.ckpt:
-        parser.error("unified requires --ckpt with a unified checkpoint or a query checkpoint")
-    if (args.direct_local_graph or args.fast_face_preprocessing) and args.assembly_scope != "solid":
-        parser.error("--direct-local-graph and --fast-face-preprocessing require --assembly-scope solid")
+    local_host = args.host in ('127.0.0.1', 'localhost')
+    if args.agent_workspace_dir is not None and not local_host:
+        parser.error('--agent-workspace-dir requires --host 127.0.0.1 or localhost')
+    if args.cad_chat:
+        if not local_host:
+            parser.error('--cad-chat requires --host 127.0.0.1 or localhost')
+        try:
+            planner = OllamaPlanner(args.cad_chat_model, args.cad_chat_port, args.cad_chat_timeout)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    checkpoint = None
+    checkpoint_profile = None
+    if args.model_variant != 'hole':
+        if args.ckpt is not None:
+            checkpoint = PROJECT_ROOT / args.ckpt
+        elif args.model_variant == 'unified':
+            checkpoint = PROJECT_ROOT / DEFAULT_UNIFIED_CHECKPOINT
+            fallback = "请用 --ckpt 指定统一识别权重，或用 --model-variant hole 启动免权重孔识别。"
+            if not checkpoint.is_file():
+                parser.error(f"未找到 18k 冻结候选权重 {checkpoint}。{fallback}")
+            try:
+                with checkpoint.open('rb') as source:
+                    digest = hashlib.file_digest(source, 'sha256').hexdigest()
+            except OSError as exc:
+                parser.error(str(exc))
+            if digest != DEFAULT_UNIFIED_CHECKPOINT_SHA256:
+                parser.error(f"18k 冻结候选权重 SHA256 不匹配 {checkpoint}。{fallback}")
+            checkpoint_profile = 'frozen_18000_candidate'
+        elif args.model_variant in ('auto', 'semantic'):
+            checkpoint = PROJECT_ROOT / DEFAULT_SEMANTIC_CHECKPOINT
+        else:
+            parser.error(f'--model-variant {args.model_variant} requires --ckpt')
+        if not checkpoint.is_file():
+            parser.error(f"未找到权重文件 {checkpoint}。请用 --ckpt 指定权重路径。")
+
     from src.inference import create_inference_engine
-    checkpoint = Path(args.ckpt or "checkpoints/mfcadpp_full3000_best.pt")
-    Handler.engine = create_inference_engine(PROJECT_ROOT / checkpoint, args.device, args.model_variant,
-                                             assembly_scope=args.assembly_scope,
-                                             direct_local_graph=args.direct_local_graph,
-                                             fast_face_preprocessing=args.fast_face_preprocessing)
-    if args.cache_preprocessing and Handler.engine.model_variant != "unified":
+    try:
+        engine = create_inference_engine(checkpoint, args.device, args.model_variant,
+                                         assembly_scope=args.assembly_scope,
+                                         direct_local_graph=args.direct_local_graph,
+                                         fast_face_preprocessing=args.fast_face_preprocessing)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    if args.cad_chat and engine.model_variant != 'unified':
+        parser.error('--cad-chat requires unified recognition')
+    if args.agent_workspace_dir is not None and engine.model_variant != 'unified':
+        parser.error('--agent-workspace-dir requires unified recognition')
+    if args.cache_preprocessing and engine.model_variant != "unified":
         parser.error("--cache-preprocessing requires unified recognition")
+    Handler.engine = engine
+    Handler.checkpoint_profile = checkpoint_profile
+    Handler.cad_chat_service = CadChatService(planner) if args.cad_chat else None
     Handler.preprocessing_cache = {} if args.cache_preprocessing else None
     Handler.rule_cache = {} if args.cache_preprocessing else None
     Handler.annotation_manifest = args.annotation_manifest
     Handler.annotation_preview_default = args.annotation_preview
     Handler.annotation_preview_cache = {}
+    Handler.annotation_preview_disk_cache = None
     if args.annotation_geometry_cache is not None:
         from src.annotation_preview import AnnotationPreviewCache
 
         Handler.annotation_preview_disk_cache = AnnotationPreviewCache(args.annotation_geometry_cache)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[LIVE] http://{args.host}:{args.port} · {Handler.engine.model_variant} · {Handler.engine.ckpt_name}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        if args.agent_workspace_dir is not None:
+            Handler.agent_workspace = create_agent_workspace(Handler, args.agent_workspace_dir, checkpoint)
+        print(f"[LIVE] http://{args.host}:{args.port} · {Handler.engine.model_variant} · {Handler.engine.ckpt_name}",
+              flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if Handler.agent_workspace is not None:
+                Handler.agent_workspace.close()
+                Handler.agent_workspace = None
 
 
 if __name__ == "__main__":

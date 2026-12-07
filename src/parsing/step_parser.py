@@ -19,7 +19,10 @@ from OCC.Core.STEPControl import STEPControl_Reader
 from OCC.Core.IFSelect import IFSelect_RetDone
 from OCC.Core.ShapeFix import ShapeFix_Shape
 from OCC.Core.TopoDS import TopoDS_Shape, TopoDS_Face, TopoDS_Edge, TopoDS_Wire, topods
-from OCC.Core.TopAbs import TopAbs_FACE, TopAbs_EDGE, TopAbs_WIRE
+from OCC.Core.TopAbs import (
+    TopAbs_COMPOUND, TopAbs_COMPSOLID, TopAbs_EDGE, TopAbs_FACE,
+    TopAbs_SHELL, TopAbs_SOLID, TopAbs_WIRE,
+)
 from OCC.Core.TopExp import TopExp_Explorer, topexp
 from OCC.Core.TopTools import (
     TopTools_IndexedMapOfShape,
@@ -42,6 +45,17 @@ from ..utils.geo_utils import (
 from ..utils.logger import get_logger
 
 logger = get_logger("step_parser")
+
+
+def _check_step_failures(checks, path: str, stage: str) -> None:
+    checks.Start()
+    while checks.More():
+        check = checks.Value()
+        if check.NbFails():
+            entity = checks.Number()
+            location = f"实体 #{entity}" if entity > 0 else "文件"
+            raise RuntimeError(f"STEP {stage}失败，{location}：{check.CFail(1)} ({path})")
+        checks.Next()
 
 
 @dataclass
@@ -307,12 +321,29 @@ class STEPParser:
         status = reader.ReadFile(path_str)
         if status != IFSelect_RetDone:
             raise RuntimeError(f"无法读取 STEP 文件: {path_str}")
-        reader.TransferRoots()
+        session = reader.WS()
+        _check_step_failures(session.ModelCheckList(False), path_str, "读取")
+
+        expected = reader.NbRootsForTransfer()
+        transferred = reader.TransferRoots()
+        _check_step_failures(session.TransferReader().LastCheckList(), path_str, "转换")
+        if expected == 0 or transferred != expected or reader.NbShapes() == 0:
+            raise RuntimeError(f"STEP 转换不完整，已转换 {transferred}/{expected} 个根 ({path_str})")
+        containers = (TopAbs_COMPOUND, TopAbs_COMPSOLID, TopAbs_SOLID, TopAbs_SHELL)
+        for index in range(1, reader.NbShapes() + 1):
+            component = reader.Shape(index)
+            if component.IsNull() or (component.ShapeType() in containers and component.NbChildren() == 0):
+                raise RuntimeError(f"STEP 转换产生空形体 #{index} ({path_str})")
+
         shape = reader.OneShape()
+        if shape.IsNull():
+            raise RuntimeError(f"STEP 转换未生成形体 ({path_str})")
         if self.heal_topology:
             fixer = ShapeFix_Shape(shape)
             fixer.Perform()
             shape = fixer.Shape()
+            if shape.IsNull():
+                raise RuntimeError(f"STEP 拓扑修复未生成形体 ({path_str})")
         return shape
 
     def parse(self, shape_or_path: TopoDS_Shape | str | Path) -> ParsedBRepModel:

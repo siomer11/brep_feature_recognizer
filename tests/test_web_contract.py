@@ -3,6 +3,7 @@ import hashlib
 import json
 import io
 from pathlib import Path
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -55,6 +56,136 @@ class FakeEngine:
         self.kwargs = kwargs
         self.payload = self.path.read_bytes()
         return {'part': 'upload.step', 'num_faces': 1, 'per_face': [], 'instances': [], 'provenance': {}}
+
+
+@pytest.fixture
+def web_startup(tmp_path, monkeypatch):
+    startup = SimpleNamespace(engines=[], models=[], workspaces=[], engine_error=None)
+
+    def create_engine(checkpoint, device, model_variant, **options):
+        startup.engines.append((checkpoint, device, model_variant, options))
+        if startup.engine_error is not None:
+            raise startup.engine_error
+        return SimpleNamespace(ckpt_name=checkpoint.name if checkpoint else 'geometry', device=device or 'cpu',
+                               val_f1=None, model_variant='semantic' if model_variant == 'auto' else model_variant,
+                               assembly_scope=options['assembly_scope'] or 'solid', hole_subtypes=[],
+                               hole_crosswalk=[], unified_capabilities={}, taxonomy=[], methods=[])
+
+    def create_workspace(_handler, root, checkpoint):
+        workspace = SimpleNamespace(root=root, closed=False)
+        workspace.close = lambda: setattr(workspace, 'closed', True)
+        startup.workspaces.append((checkpoint, workspace))
+        return workspace
+
+    class StartupHandler(web.Handler):
+        def _send(self, status, body, content_type=None):
+            assert status == 200
+            startup.models.append(body)
+
+    class TestServer:
+        def __init__(self, address, handler):
+            self.server_address = address
+            self.handler = handler
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            pass
+
+        def serve_forever(self):
+            handler = self.handler.__new__(self.handler)
+            handler.path = '/api/model'
+            handler.headers = {'Host': '127.0.0.1'}
+            handler.client_address = ('127.0.0.1', 1234)
+            handler.server = self
+            handler.do_GET()
+
+    def run(*args):
+        monkeypatch.setattr(sys, 'argv', ['web_25class.py', *args])
+        web.main()
+
+    def write_checkpoint(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'test checkpoint')
+        return path
+
+    startup.run = run
+    startup.write_checkpoint = write_checkpoint
+    startup.root = tmp_path
+    monkeypatch.setattr(web, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(web, 'Handler', StartupHandler)
+    monkeypatch.setattr(web, 'ThreadingHTTPServer', TestServer)
+    monkeypatch.setattr(web, 'create_agent_workspace', create_workspace)
+    monkeypatch.setitem(sys.modules, 'src.inference', SimpleNamespace(create_inference_engine=create_engine))
+    monkeypatch.setattr(web, 'DEFAULT_UNIFIED_CHECKPOINT_SHA256', hashlib.sha256(b'test checkpoint').hexdigest())
+    return startup
+
+
+def test_default_web_uses_frozen_unified_candidate_with_checkpoint_scope(web_startup):
+    checkpoint = web_startup.write_checkpoint(web_startup.root / web.DEFAULT_UNIFIED_CHECKPOINT)
+    web_startup.run('--port', '8083', '--direct-local-graph', '--fast-face-preprocessing')
+    web_startup.run('--port', '8085', '--annotation-preview')
+    assert web_startup.engines[0] == (checkpoint, None, 'unified', {
+        'assembly_scope': None, 'direct_local_graph': True, 'fast_face_preprocessing': True,
+    })
+    assert web_startup.models[0]['checkpoint_profile'] == 'frozen_18000_candidate'
+    assert web_startup.models[0]['assembly_scope'] == 'solid'
+    assert web_startup.models[1]['annotation_preview_default'] is True
+    assert all(not model['agent_workspace'] for model in web_startup.models)
+    assert not web_startup.workspaces
+
+
+@pytest.mark.parametrize('bad_digest', [False, True])
+def test_default_web_checkpoint_error_offers_explicit_alternatives(web_startup, capsys, bad_digest):
+    if bad_digest:
+        checkpoint = web_startup.write_checkpoint(web_startup.root / web.DEFAULT_UNIFIED_CHECKPOINT)
+        checkpoint.write_bytes(b'unexpected checkpoint')
+    with pytest.raises(SystemExit) as exc:
+        web_startup.run()
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert ('SHA256 不匹配' if bad_digest else '未找到 18k') in error
+    assert '--ckpt' in error and '--model-variant hole' in error
+    assert not web_startup.engines
+
+
+@pytest.mark.parametrize('variant', ['auto', 'semantic', 'boundary', 'query', 'hole'])
+def test_explicit_web_variants_keep_their_checkpoint_contract(web_startup, variant):
+    args = ['--model-variant', variant]
+    if variant in ('auto', 'semantic'):
+        checkpoint = web_startup.write_checkpoint(web_startup.root / web.DEFAULT_SEMANTIC_CHECKPOINT)
+    elif variant == 'hole':
+        checkpoint = None
+    else:
+        checkpoint = web_startup.write_checkpoint(web_startup.root / 'explicit.pt')
+        args += ['--ckpt', str(checkpoint)]
+    web_startup.run(*args)
+    assert web_startup.engines[0][:3] == (checkpoint, None, variant)
+    assert 'checkpoint_profile' not in web_startup.models[0]
+
+
+def test_chat_and_agent_are_independent_web_options(web_startup):
+    checkpoint = web_startup.write_checkpoint(web_startup.root / 'custom.pt')
+    storage = web_startup.root / 'workspace'
+    web_startup.run('--ckpt', str(checkpoint), '--cad-chat')
+    web_startup.run('--ckpt', str(checkpoint), '--agent-workspace-dir', str(storage))
+    assert web_startup.models[0]['cad_chat']['enabled'] is True
+    assert web_startup.models[0]['agent_workspace'] is False
+    assert web_startup.models[1]['agent_workspace'] is True
+    assert 'cad_chat' not in web_startup.models[1]
+    [(workspace_checkpoint, workspace)] = web_startup.workspaces
+    assert workspace_checkpoint == checkpoint and workspace.root == storage and workspace.closed
+
+
+def test_web_converts_engine_scope_validation_to_cli_error(web_startup, capsys):
+    checkpoint = web_startup.write_checkpoint(web_startup.root / 'custom.pt')
+    web_startup.engine_error = ValueError('direct graph requires solid scope')
+    with pytest.raises(SystemExit) as exc:
+        web_startup.run('--ckpt', str(checkpoint), '--assembly-scope', 'whole', '--direct-local-graph')
+    assert exc.value.code == 2
+    assert 'direct graph requires solid scope' in capsys.readouterr().err
+    assert not web_startup.models
 
 
 def test_upload_uses_shared_engine_and_removes_temporary_files():
@@ -184,6 +315,47 @@ def test_queue_is_loopback_only_and_does_not_expose_local_paths(queue_manifest):
     assert handler.response[0] == 200
     assert handler.response[1]['annotation_queue']['id'] == queue_manifest[0]
     assert handler.engine.kwargs['ground_truth'] is None
+
+
+def test_locked_intake_only_allows_preview_for_the_same_step(queue_manifest, monkeypatch):
+    identifier, step, manifest, document = queue_manifest
+    entry = document['selected'][0]
+    entry.update(annotation_split='test', blind_review=True)
+    manifest.write_text(json.dumps(document), encoding='utf-8')
+    calls = []
+
+    class Handler(web.Handler):
+        engine = FakeEngine()
+        annotation_manifest = manifest
+
+        def _send(self, status, body, content_type=None):
+            self.response = (status, body)
+
+        def _send_inference_result(self, result):
+            self.response = (200, result)
+
+    def run(*_args, preview_only=False, **_kwargs):
+        calls.append(preview_only)
+        return {}
+
+    monkeypatch.setattr(web, 'run_upload', run)
+    handler = Handler.__new__(Handler)
+    handler.client_address = ('127.0.0.1', 42424)
+    handler.server = SimpleNamespace(server_address=('127.0.0.1', 8083))
+
+    def post(path, payload):
+        handler.path = path
+        handler.headers = {'Host': '127.0.0.1:8083', 'Content-Length': str(len(payload))}
+        handler.rfile = io.BytesIO(payload)
+        handler.do_POST()
+        return handler.response
+
+    status, preview = post('/api/annotation-queue/infer', json.dumps({'id': identifier}).encode())
+    assert status == 200 and preview['annotation_queue']['blind_review'] is True
+    assert post('/api/annotation-queue/infer', json.dumps({'id': identifier, 'preview_only': False}).encode())[0] == 403
+    monkeypatch.setattr(web, 'parse_upload', lambda *_args: ('renamed.step', step.read_bytes(), None))
+    assert post('/api/infer', b'upload')[0] == 403
+    assert calls == [True]
 
 
 def test_annotation_review_schema_and_queue_save_round_trip(queue_manifest, monkeypatch):

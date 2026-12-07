@@ -129,6 +129,9 @@ def freeze_comparison(root, runs, manifest, supplement):
         if any(config.get(key) != getattr(run, key) for key in ('variant', 'seed', 'assembly_scope', 'compact', 'epochs',
                                                                 'no_hole_subtypes', 'label_fraction')) or len(history) != run.epochs:
             raise ValueError(f'{name} does not match the requested training budget or configuration')
+        for key in ('no_absolute_position', 'multiscale_physical_attention', 'solid_geo_normalization'):
+            if config.get(key, False) != getattr(run, key, False):
+                raise ValueError(f'{name} does not match the requested architecture option {key}')
         state = torch.load(checkpoint, map_location='cpu', weights_only=False)
         provenance = state['provenance']
         validation = json.loads((checkpoint.parent/'best_val_report.json').read_text(encoding='utf-8'))

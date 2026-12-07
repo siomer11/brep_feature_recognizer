@@ -286,3 +286,44 @@ def test_merge_split_aggregation_uses_instance_counts_not_part_means():
     assert combined['count_error'] == 0
     empty = aggregate_instance_reports([evaluate_instances([], [], 1)])
     assert empty['merge_rate'] == empty['split_rate'] == 0
+
+
+def test_hole_separation_penalizes_other_instances_without_cutting_disconnected_truth():
+    from src.instances.losses import _hole_merge_penalty, instance_targets
+
+    classes, masks = instance_targets([
+        {'class_id': 1, 'face_ids': [0, 2]},
+        {'class_id': 12, 'face_ids': [1]},
+        {'class_id': 23, 'face_ids': [3]},
+    ], 4, 'cpu')
+    assignments = torch.tensor([0, 1, 2])
+    separated = torch.tensor([[6., -6., 6., 6.], [-6., 6., -6., -6.], [6., 6., 6., 6.]])
+    merged = separated.clone()
+    merged[0, 1] = 6.
+    merged.requires_grad_()
+
+    clean = _hole_merge_penalty(separated, assignments, classes, masks)
+    penalty = _hole_merge_penalty(merged, assignments, classes, masks)
+    assert penalty > clean + 2
+    penalty.backward()
+    assert merged.grad[0, 1] > 0
+    assert merged.grad[0, [0, 2, 3]].abs().sum() == 0
+    assert merged.grad[2].abs().sum() == 0
+
+
+def test_reviewed_separation_keeps_true_faces_and_skips_other_holes():
+    from src.instances.losses import _hole_merge_penalty, instance_targets
+
+    classes, masks = instance_targets([
+        {'class_id': 1, 'face_ids': [0, 1]},
+        {'class_id': 12, 'face_ids': [2]},
+        {'class_id': 12, 'face_ids': [3]},
+    ], 4, 'cpu')
+    logits = torch.zeros((3, 4), requires_grad=True)
+    assignments = torch.tensor([0, 1, 2])
+    assert _hole_merge_penalty(logits, assignments, classes, masks, ()).item() == 0.
+    _hole_merge_penalty(logits, assignments, classes, masks, ((0, 1),)).backward()
+    assert logits.grad[0, 2] > 0
+    assert torch.all(logits.grad[0, :2] < 0)
+    assert logits.grad[0, 3] == 0
+    assert torch.count_nonzero(logits.grad[2]) == 0

@@ -791,9 +791,24 @@ def _classify(part, walls, rounds, region, group, main, openings, caps, shoulder
     elif len(radii) >= 2 and (shoulders or (internal_cones and (through or caps))):
         kind = Kind.MULTISTEP_HOLE if internal_cones or len(radii) >= 3 else Kind.COUNTERBORE_HOLE
         largest = max(cylinders, key=lambda w: w.radius)
-        large_sections = [w.extent(axis, origin) for w in cylinders if abs(w.radius - largest.radius) <= tolerance]
-        parameters.update(counterbore_diameter_mm=_number(2 * largest.radius),
-                          counterbore_depth_mm=_number(max(z[1] for z in large_sections) - min(z[0] for z in large_sections)))
+        spans = sorted(w.extent(axis, origin) for w in cylinders if abs(w.radius - largest.radius) <= tolerance)
+        contiguous = []
+        for start, stop in spans:
+            if contiguous and start <= contiguous[-1][1] + tolerance:
+                previous_start, previous_stop = contiguous[-1]
+                contiguous[-1] = (previous_start, max(previous_stop, stop))
+            else:
+                contiguous.append((start, stop))
+        outer_diameter = _number(2 * largest.radius)
+        parameters['counterbore_diameter_mm'] = outer_diameter
+        parameters['counterbore_sections'] = [
+            dict(start_mm=_number(start - low), end_mm=_number(stop - low),
+                 depth_mm=_number(stop - start), diameter_mm=outer_diameter)
+            for start, stop in contiguous
+        ]
+        if len(contiguous) == 1:
+            start, stop = contiguous[0]
+            parameters['counterbore_depth_mm'] = _number(stop - start)
         for w in cylinders:
             if abs(w.radius - largest.radius) <= tolerance:
                 roles[w.face_id] = 'counterbore_wall'

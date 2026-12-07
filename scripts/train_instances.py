@@ -43,6 +43,10 @@ def build_parser():
     parser.add_argument("--compact", action="store_true", help="Use a smaller backbone and decoder for pipeline experiments")
     parser.add_argument("--separate-relations", action="store_true")
     parser.add_argument("--no-absolute-position", action="store_true")
+    parser.add_argument("--multiscale-physical-attention", action="store_true",
+                        help="Use one- and three-hop physical neighborhoods in the face attention heads")
+    parser.add_argument("--solid-geo-normalization", action="store_true",
+                        help="Normalize the analytic face stream by each solid's area and centroid")
     parser.add_argument("--boundary-weight", type=float, default=1.0)
     parser.add_argument("--label-fraction", type=float, default=1.0)
     parser.add_argument("--freeze-backbone", action="store_true", help="Diagnostic run; recorded in provenance")
@@ -67,6 +71,8 @@ def main():
         parser.error("--subtype-supplement-manifest is only used during training")
     if args.initialize_query and (args.variant != "unified" or args.pretrained_backbone or args.compact or args.evaluate_test):
         parser.error("--initialize-query requires unified mode and loads the query architecture and weights")
+    if args.initialize_query and (args.multiscale_physical_attention or args.solid_geo_normalization):
+        parser.error("Housing architecture ablations require a clean initialization")
     if args.resize_query_initialization and not args.initialize_query:
         parser.error("--resize-query-initialization requires --initialize-query in training")
     if args.no_hole_subtypes and args.variant != "unified":

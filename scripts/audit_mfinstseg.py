@@ -56,36 +56,7 @@ def select_verified_candidates(candidates: list[dict], count: int, seed: int, sp
 
 def audit_dataset(dataset_root: Path, partition_dir: Path, counts: dict[str, int],
                   seed: int = 42, parse_step: bool = False, cache_dir: Path | None = None) -> dict:
-    raw = {split: (partition_dir / f"{split}.txt").read_text(encoding="utf-8").splitlines()
-           for split in ("train", "val", "test")}
-    clean, excluded = sanitize_splits(raw)
-    candidates, seen_hash = {split: [] for split in clean}, {}
-    for split in ("test", "val", "train"):
-        for part_id in clean[split]:
-            step = dataset_root / "steps" / f"{part_id}.step"
-            label = dataset_root / "labels" / f"{part_id}.json"
-            try:
-                if not step.is_file() or not label.is_file():
-                    raise FileNotFoundError("missing STEP or label file")
-                labels = validate_labels(read_label_record(label, part_id))
-                step_hash, label_hash = file_sha256(step), file_sha256(label)
-                if step_hash in seen_hash:
-                    kept = seen_hash[step_hash]
-                    excluded.append({"part_id": part_id, "excluded_split": split,
-                        "reason": "duplicate_step_bytes", "kept_part_id": kept["part_id"],
-                        "kept_split": kept["split"], "label_conflict": kept["label_sha256"] != label_hash})
-                    continue
-                record = {"part_id": part_id, "step_path": str(step.resolve()),
-                    "label_path": str(label.resolve()), "step_sha256": step_hash,
-                    "label_sha256": label_hash, "num_faces": len(labels["semantic"]),
-                    "num_instances": len(labels["instances"]),
-                    "class_ids": sorted({i["class_id"] for i in labels["instances"]}),
-                    "face_order_verified": False}
-                candidates[split].append(record)
-                seen_hash[step_hash] = {**record, "split": split}
-            except Exception as error:
-                excluded.append({"part_id": part_id, "excluded_split": split,
-                                 "reason": "invalid_sample", "error": str(error)})
+    candidates, excluded = collect_official_records(dataset_root, partition_dir)
     label_valid_counts = {split: len(values) for split, values in candidates.items()}
     selected, geometry_attempts = {}, 0
     for split in ("train", "val", "test"):
@@ -117,6 +88,41 @@ def audit_dataset(dataset_root: Path, partition_dir: Path, counts: dict[str, int
         "geometry_order_audited": parse_step, "geometry_duplicate_audit": "not_performed; byte hashes only",
         "shortfall": {s: max(0, counts[s] - len(selected[s])) for s in counts},
         "splits": selected, "excluded": excluded}
+
+
+def collect_official_records(dataset_root: Path, partition_dir: Path) -> tuple[dict, list]:
+    """Validate all labels and content ownership in the original publisher split lists."""
+    raw = {split: (partition_dir / f"{split}.txt").read_text(encoding="utf-8").splitlines()
+           for split in ("train", "val", "test")}
+    clean, excluded = sanitize_splits(raw)
+    candidates, seen_hash = {split: [] for split in clean}, {}
+    for split in ("test", "val", "train"):
+        for part_id in clean[split]:
+            step = dataset_root / "steps" / f"{part_id}.step"
+            label = dataset_root / "labels" / f"{part_id}.json"
+            try:
+                if not step.is_file() or not label.is_file():
+                    raise FileNotFoundError("missing STEP or label file")
+                labels = validate_labels(read_label_record(label, part_id))
+                step_hash, label_hash = file_sha256(step), file_sha256(label)
+                if step_hash in seen_hash:
+                    kept = seen_hash[step_hash]
+                    excluded.append({"part_id": part_id, "excluded_split": split,
+                        "reason": "duplicate_step_bytes", "kept_part_id": kept["part_id"],
+                        "kept_split": kept["split"], "label_conflict": kept["label_sha256"] != label_hash})
+                    continue
+                record = {"part_id": part_id, "step_path": str(step.resolve()),
+                    "label_path": str(label.resolve()), "step_sha256": step_hash,
+                    "label_sha256": label_hash, "num_faces": len(labels["semantic"]),
+                    "num_instances": len(labels["instances"]),
+                    "class_ids": sorted({i["class_id"] for i in labels["instances"]}),
+                    "face_order_verified": False}
+                candidates[split].append(record)
+                seen_hash[step_hash] = {**record, "split": split}
+            except Exception as error:
+                excluded.append({"part_id": part_id, "excluded_split": split,
+                                 "reason": "invalid_sample", "error": str(error)})
+    return candidates, excluded
 
 
 def audit_fixture_manifest(path: Path, parse_step: bool = False) -> dict:

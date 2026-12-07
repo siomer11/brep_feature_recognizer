@@ -161,3 +161,73 @@ def test_frozen_sha_mismatch_does_not_publish_a_manifest_or_bad_member(tmp_path,
     assert not (output / 'manifest.json').exists()
     assert target.exists() is existing and (not existing or target.read_bytes() == b'STEP-a')
     assert not list(output.rglob('*.partial'))
+
+
+def test_expanded_training_keeps_frozen_eval_and_excludes_unselected_heldout_duplicate(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from scripts import expand_mfinstseg_training as expand
+    from scripts.audit_mfinstseg import collect_official_records
+    from scripts.materialize_mfinstseg_frozen import portable_manifest
+
+    partition_dir = partitions(tmp_path, 'a\nextra\ncopy\n')
+    (partition_dir / 'val.txt').write_text('b\n')
+    (partition_dir / 'test.txt').write_text('c\nunselected\n')
+    dataset = tmp_path / 'dataset'
+    (dataset / 'steps').mkdir(parents=True)
+    (dataset / 'labels').mkdir()
+    for part_id in ('a', 'extra', 'copy', 'b', 'c', 'unselected'):
+        content = 'unselected' if part_id == 'copy' else part_id
+        (dataset / 'steps' / f'{part_id}.step').write_text(content)
+        (dataset / 'labels' / f'{part_id}.json').write_text(json.dumps({'seg': [1], 'inst': [[1]]}))
+    candidates, _ = collect_official_records(dataset, partition_dir)
+    rows = {split: [{**entries[0], 'face_order_verified': True}] for split, entries in candidates.items()}
+    frozen = portable_manifest({'source': 'official_MFInstSeg', 'data_version': 'fixture', 'splits': rows})
+    manifest = tmp_path / 'frozen.json'
+    manifest.write_text(json.dumps(frozen))
+    checked = []
+    monkeypatch.setattr(expand, 'ProcessPoolExecutor', ThreadPoolExecutor)
+    monkeypatch.setattr(expand, 'verify_step_geometry', lambda row: checked.append(row['part_id']))
+
+    result = expand.expand_training_split(dataset, partition_dir, manifest, 2, 42, 1)
+
+    assert checked == ['extra']
+    assert result['splits']['val'] == frozen['splits']['val']
+    assert result['splits']['test'] == frozen['splits']['test']
+    assert [row['part_id'] for row in result['splits']['train']] == ['a', 'extra']
+    assert any(row['part_id'] == 'copy' and row['kept_part_id'] == 'unselected' for row in result['excluded'])
+    assert result['selected_counts'] == {'train': 2, 'val': 1, 'test': 1}
+
+
+def test_mixed_training_loads_only_audited_external_training_files(tmp_path):
+    from scripts.audit_mftrcad import SOURCE as mftrcad_source
+    from scripts.prepare_mixed_instance_training import MIXED_SOURCE, prepare_mixed_training
+    from src.instances.data import DATA_VERSION, file_sha256
+
+    def create_manifest(name, source):
+        directory = tmp_path / name
+        directory.mkdir()
+        splits = {split: [] for split in ('train', 'val', 'test')}
+        for split in splits:
+            part_id = f'{name}-{split}'
+            filename = directory / f'{part_id}.step'
+            label = directory / f'{part_id}.json'
+            filename.write_text(part_id)
+            label.write_text('{}')
+            splits[split] = [dict(part_id=part_id, step_path=filename.name, label_path=label.name,
+                                 face_order_verified=True, step_sha256=file_sha256(filename),
+                                 label_sha256=file_sha256(label))]
+        path = directory / 'manifest.json'
+        path.write_text(json.dumps(dict(source=source, data_version=DATA_VERSION, materialized=True, splits=splits)))
+        return path, splits
+
+    base, _ = create_manifest('base', 'official_MFInstSeg')
+    extra, splits = create_manifest('extra', mftrcad_source)
+    (extra.parent / splits['val'][0]['step_path']).unlink()
+    report = prepare_mixed_training(base, extra)
+    assert report['source'] == MIXED_SOURCE
+    assert {split: [row['part_id'] for row in rows] for split, rows in report['splits'].items()} == {
+        'train': ['base-train', 'extra-train'], 'val': ['base-val'], 'test': ['base-test'],
+    }
+    (extra.parent / splits['train'][0]['label_path']).write_text('changed')
+    with pytest.raises(ValueError, match='changed after audit'):
+        prepare_mixed_training(base, extra)

@@ -32,6 +32,7 @@ REFERENCE_009_STEM = '00000558_41a24c0b74a34217832f5af0_step_009'
 REFERENCE_009_SHA256 = 'a16ad28f456405b5c0039e4e98c1562f8fa56b06d957f812d7ee7699278a5e2b'
 REFERENCE_009_COVER_GROUPS = {(24, 25, 26), (33, 34, 35), (78, 80, 81), (79, 82, 83)}
 REFERENCE_009_MAIN_BORE = {118, 136, 137, 147, 148, 177, 178, 179, 180, 467, 468}
+REFERENCE_009_OFFSET_PASSAGE = set(range(138, 145))
 
 
 def thread_status(hole):
@@ -91,6 +92,18 @@ def landmark_checks(part_path, sha256, holes, external, candidates=None):
             bore = next((row for row in candidates if set(row['face_ids']) == REFERENCE_009_MAIN_BORE), None)
             check('continuous_main_bore', bore and bore['parameters'].get('is_through') is True,
                   bore['face_ids'] if bore else [])
+            passage = next((row for row in candidates if set(row['face_ids']) == REFERENCE_009_OFFSET_PASSAGE), None)
+            proof = passage['evidence'] if passage else {}
+            relations = {row['relation']: row['target_face_ids'] for row in proof.get('connection_evidence', [])}
+            check('offset_passage_connects_to_main_bore_without_absorbing_blind_branch',
+                  passage and passage['subtype_id'] is None and passage['parameters'].get('is_through') is None
+                  and isclose(passage['parameters'].get('axis_offset_mm', 0), 8., abs_tol=.05)
+                  and proof.get('unobstructed_offset_rays') == 5 and proof.get('transition_face_ids') == [139, 144]
+                  and relations == {'opens_into': [137], 'connected_blind_branch': [145, 146]}
+                  and {145, 146} in masks,
+                  dict(face_ids=passage['face_ids'] if passage else [],
+                       axis_offset_mm=passage['parameters'].get('axis_offset_mm') if passage else None,
+                       verified_rays=proof.get('unobstructed_offset_rays'), connection_targets=relations))
             ring_overlap = sorted(set(range(151, 160)).intersection(set().union(*masks)))
             check('sealing_groove_excluded_from_holes', not ring_overlap, ring_overlap)
             branches = ({115, 116, 117}, {119, 120, 121}, {133, 134, 135}, {457, 458, 487})

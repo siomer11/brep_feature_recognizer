@@ -1,95 +1,57 @@
-# B-Rep 加工特征识别系统 (`brep_feature_recognizer`)
+# B-Rep 加工特征实例识别与复杂孔几何复核
 
-实例分割、阶段诊断和人工标注入口见 [实例分割实验与标注指南](docs/实例分割实验与标注指南.md)。以下 97.99% 成绩对应既有逐面语义模型。边界模型与查询模型的实验结果见指南。
+从 STEP 提取 B-Rep 面和实体归属，在面邻接图上预测加工特征实例，再用孔壁、开口、截面和材料证据复核复杂孔。工作台提供原始查询掩码、孔几何候选、证据面定位和 JSON 导出。查询和几何结果各自保留来源，孔尺寸来自 B-Rep 测量。
 
-Query 掩码、孔几何证据融合及孔子类监督的 CLI、网页与实验入口见 [统一加工特征识别](docs/统一加工特征识别.md)。
+## 运行工作台
 
-只识别孔时，运行 `python web_25class.py --model-variant hole --port 8082`。孔专用模式按六类建议加工方法组织十二种孔几何类型，支持装配体逐实体识别和内螺纹几何判定。详见 [孔特征专用识别](docs/孔特征专用识别.md)。
+```powershell
+conda activate brepfr
+python web_25class.py
+```
 
-## 四个入口
+打开 [本机工作台](http://127.0.0.1:8081/)，上传 `.step` 或 `.stp`。在「原始查询」和「孔几何候选」间切换，点选特征或面核对归属和尺寸，用「导出结果」保存证据。默认使用逐实体训练的 [18k 冻结候选权重](outputs/cad_4090_reports/weight_search_18000/best.pt)。此权重的工业实件验收仍待完成。
 
-| 入口 | 本地命令 | 数据与权重 |
+| 用途 | 命令 |
+| --- | --- |
+| 使用另一份 Unified 权重 | `python web_25class.py --ckpt PATH_TO_UNIFIED_PT` |
+| 无权重的孔规则对照 | `python web_25class.py --model-variant hole` |
+| 独立人工复核 | 按[实件复核教程](docs/独立实件孔复核.md)生成队列，再以 `--annotation-preview --annotation-manifest` 打开 |
+
+权重和运行产物由本地目录管理。新检出代码后，可先用孔专用模式打开 `data/synthetic_steps/part_033.step`，或用 `--ckpt` 提供已准备的权重。`query`、`semantic` 和 `boundary` 继续用于[模型对照复现](docs/实例分割实验与标注指南.md)。[工艺语义与对话](docs/工艺语义与本地对话.md)记录选配的本地对话和 Agent 工作区。
+
+## 技术路线
+
+1. **通用实例识别。** 把 STEP 面映射到规范面 ID，建立物理邻接和共轴关系。在实体内使用 Query 预测实例类别和面集，按面集评估错拆、错并和识别准确率。
+2. **复杂孔复核。** 独立检查孔壁、开口和材料隔断，区分相邻独立孔与相贯孔。按轴向段输出几何尺寸，把证据指回所属实体和规范面。
+3. **同件对照。** 保留查询掩码和几何候选，对同一份 STEP 与人标比较实例结果。公开、参数化壳体和独立实件分别汇报。
+
+## 主实验结果
+
+| 实验 | 范围 | 结果与用途 |
 | --- | --- | --- |
-| 通用加工特征 | `python web_25class.py --model-variant query --ckpt QUERY.pt --port 8081` | 使用对应的训练权重。可用 `semantic`、`boundary` 和各自的权重复现实验基线。 |
-| 孔特征 | `python web_25class.py --model-variant hole --port 8082` | 使用 B-Rep 几何判据，上传 STEP 即可分析。 |
-| 统一加工特征 | `python web_25class.py --model-variant unified --ckpt UNIFIED.pt --port 8083` | 用统一训练入口生成权重，也支持加载已有 Query 权重进入兼容模式。 |
-| 标注工作台 | `python web_25class.py --model-variant query --ckpt QUERY.pt --port 8084` | 先用 `scripts/prepare_industrial.py --sources` 生成本地队列。网页也可直接上传单件 STEP。 |
+| 语义连通分量与 Query＋MAE | 官方 MFInstSeg，1,000 件锁定测试，三种子 | 实例 PQ **88.55% → 91.95%**，错拆率 **5.86% → 1.62%**，错并率 **3.32% → 3.56%**。[报告](outputs/official_final/test_summary.json) |
+| 物理多尺度对照 | 参数化复杂壳体家族留出，三种子 | Query、Query＋几何、物理多尺度的孔 F1 分别为 **0.8271、0.8001、0.8660**。[报告说明](docs/工艺语义与本地对话.md#三种子锁定结果) |
+| 18k 冻结候选 | 官方锁定集与困难参数化壳体分别测试 | 官方 PQ **0.9622**，困难壳体孔 F1 **0.9064**。[报告](outputs/cad_4090_reports/weight_search_18000/locked_summary.json) |
+| 独立工业实件 | 按几何家族和使用记录锁定，由人工盲标 | 待完成独立复核。冻结的 18k 与 24k 使用相同测试集，与无权重孔规则同表比较。 |
 
-仓库提供源码、网页、测试、文档和参数化 STEP 样本。工业 STEP、人工标注、第三方基准数据、模型权重与运行产物在各自的本地目录管理。训练方法和权重路径见各入口文档。四个 Git 标签记录当前快照中的入口。[成果总结及后续优化任务](docs/后续优化计划.prompt.txt)
+[工业单体 100 件](docs/工业单体100件测试集.md)用于压力测试和演示。[MFCAD++ 逐面分类报告](docs/MFCAD++泛化验证报告.md)记录历史基线的 Face Acc **97.99%**。扩训、孔子类监督与其他实验见[实例分割实验与标注指南](docs/实例分割实验与标注指南.md)。
 
-本项目面向 B-Rep（边界表示）CAD 模型，自动逐面识别加工特征（孔、通槽、盲腔、阶梯、倒角、圆角、O 型圈环槽等）。当前保留的是**准确性最高的 MFCAD++ full3000 版本**：
-
-- 模型：五路特征融合的 `TransferRecognizer`（25 类，基于 GAT + 拓扑偏置 Transformer backbone）。
-- 权重：`checkpoints/mfcadpp_full3000_best.pt`。
-- 在 MFCAD++ 官方独立 test（8,764 面，全程未参与训练/选优）：**Face Acc 0.9799 / Macro-F1 0.9700**。
-
-## 核心技术亮点
-
-1. **四路旋转不变前处理（严格保证 SO(3) 不变性，L2 < 1e-5）**：
-   - 回转轴感知的防退化确定性 LRF（`AxisStabilizedLRFBuilder`）：解析回转轴定向 + 拓扑加权质心锚定，消除圆柱/圆锥/圆环面的方向退化。
-   - 双半球 Fibonacci FoV + 孔轴向-径向截面探针（`HybridFoVProber`）：确定性 UV 裁剪曲面射线求交，输出 64 射线视野与 64 维截面探针。
-   - 内外边界环拓扑谱 + LRF-UV 微分几何网格：分离 `OuterWire`/`InnerWires`，算凹凸比例、同心度与局部微分场。
-   - 虚拟共轴/同心语义边（`CoaxialEnhancedAAGBuilder`）：物理共边之外构建跨跳共轴边，解决半圆柱分裂面与多级阶梯孔长距关联问题。
-2. **属性邻接图 + GAT + 拓扑偏置 Transformer**：面为节点、邻接为边（16 维边特征），3 层 GAT 消息传递 + 4 层 Transformer 编码，输出 256 维面 token。
-3. **五路融合分类头**：拼接 gat 256 + face_context 256 + geo 32 + loop_lrf 36 + probe 64（共 644 维），经 LayerNorm MLP 输出 25 类。
-
-## 环境搭建
+## 环境与复现
 
 ```powershell
 conda create -n brepfr python=3.11 -y
 conda activate brepfr
-conda install -c conda-forge pythonocc-core -y      # pythonOCC 必须用 conda
-pip install torch --index-url https://download.pytorch.org/whl/cu124  # 按 GPU 选 CUDA
-pip install torch-geometric faiss-cpu numpy scipy pyyaml pytest
+conda install -c conda-forge pythonocc-core -y
+pip install -r requirements.txt
 ```
 
-## 快速运行
-
-### 1. 命令行单 STEP 推理
-```powershell
-python scripts/infer_step_mfcadpp.py --input <你的零件.step>
-python scripts/infer_step_mfcadpp.py --input <零件.step> --output outputs/xxx_result.json
-```
-默认加载 `mfcadpp_full3000_best.pt`，输出每面的中/英文类别、置信度与按类面数统计。
-
-### 2. 网页上传 + 3D 上色
-```powershell
-python web_25class.py            # 默认 http://127.0.0.1:8081
-```
-浏览器打开后拖入 `.step/.stp`，三维视图按预测类别给每面上色，可旋转缩放、点面查看结果。
-
-### 3. 复现训练 / 评估（MFCAD++ 官方划分）
-```powershell
-# 冒烟档（约 2 分钟，验证管线）
-python scripts/evaluate_mfcadpp.py --train_parts 120 --val_parts 40 --test_parts 60 --epochs 30 --tag smoke
-# 完整 full3000（约 97 分钟，复现最佳模型）
-python scripts/evaluate_mfcadpp.py --train_parts 3000 --val_parts 150 --test_parts 300 --epochs 80 --tag full3000
-```
-训练时若存在 `checkpoints/cadcl_aligned.pt` 会加载其作为 backbone 初始化；报告写 `outputs/mfcadpp_<tag>_report.json`，最佳权重存 `checkpoints/`。
-
-## 目录结构
-
-```
-brep_feature_recognizer/
-├── web_25class.py            # 网页 3D 推理入口
-├── requirements.txt
-├── src/
-│   ├── parsing/    # step_parser, lrf_builder, fov_raycaster, face_tokenizer
-│   ├── encoding/   # aag_builder, brep_gat, dfs_linearizer, transformer_encoder
-│   ├── dataset/    # public_benchmarks（25 类解析）, step_generator（测试夹具）
-│   └── utils/      # geo_utils, logger, taxonomy
-├── scripts/        # evaluate_mfcadpp（训练/评估）, infer_step_mfcadpp（推理）
-├── tests/          # conftest, test_parser, test_lrf, test_infer_full3000
-├── checkpoints/    # mfcadpp_full3000_best.pt, cadcl_aligned.pt
-├── data/
-│   ├── external_benchmarks/  # MFCAD++/MFCAD/AAGNet 数据集
-│   └── synthetic_steps/      # 合成演示零件
-└── outputs/        # mfcadpp_full3000_report.json
-```
-
-## 测试
+如需 GPU，按训练环境选择匹配的 PyTorch CUDA 构建。已核验的 Windows 环境使用 Python 3.11、pythonOCC 8.0.1.1 和 PyTorch 2.6.0+cu124。
 
 ```powershell
-python -m pytest tests -v
+python scripts/infer_step_mfcadpp.py --input data/synthetic_steps/part_033.step `
+  --model-variant unified --ckpt outputs/cad_4090_reports/weight_search_18000/best.pt `
+  --output outputs/part_033_unified.json
+python -X utf8 -m pytest tests -q
 ```
-覆盖 STEP 解析、LRF/前处理旋转不变性，以及 full3000 权重加载与 25 类推理冒烟检查。
+
+`src/parsing` 和 `src/encoding` 负责 STEP 前处理与建图，`src/instances` 负责训练、解码和评分，`src/holes` 负责孔规则证据，`src/semantics` 负责结果引用。复现命令和实验配置保存在 `scripts` 与 `docs`。

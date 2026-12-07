@@ -76,8 +76,12 @@ function updateRecognitionLayer(){
       unresolved_round_hole_masks:'查询孔掩码与几何孔道缺少一一对应，实例归属待核验。',
       no_query_instances:'本次查询未检出加工实例，几何测量提供了孔候选。'
     };
-    $('layer-note').textContent=notes[view.reason] || (geometry?'按 STEP 孔壁和开口测量分组。':'按模型查询的通用类别与面掩码显示。');
-    $('layer-note').toggleAttribute('data-conflict',Boolean(notes[view.reason]));
+    const alignment = view.alignment;
+    const coverage = alignment && alignment.matched_count < alignment.candidate_count
+      ? `同实体孔候选一一对应 ${alignment.matched_count}/${alignment.candidate_count} 组，其余候选待复核。` : '';
+    $('layer-note').textContent=notes[view.reason] || coverage ||
+      (geometry?'按 STEP 孔壁和开口测量分组。':'按模型查询的通用类别与面掩码显示。');
+    $('layer-note').toggleAttribute('data-conflict',Boolean(notes[view.reason] || coverage));
   }
   if (geometry!==candidateDisplay.active) {
     const transparent=$('transparent-stock');
@@ -232,14 +236,19 @@ function init3D(){
   }catch(error){$('dependency-error').hidden=false;$('dependency-error').textContent='无法创建三维视图：'+error.message;}
 }
 function disposeGroup(group){if(!group)return;while(group.children.length){const obj=group.children[0];group.remove(obj);obj.traverse(child=>{child.geometry?.dispose();if(child.material){(Array.isArray(child.material)?child.material:[child.material]).forEach(m=>m.dispose());}});}}
+function createFaceMesh(mesh){
+  if(!mesh?.vertices?.length)return null;
+  const geometry=new THREE.BufferGeometry();geometry.setAttribute('position',new THREE.Float32BufferAttribute(mesh.vertices.flat(),3));geometry.setIndex(mesh.triangles.flat());geometry.computeVertexNormals();
+  const material=new THREE.MeshPhongMaterial({color:mesh.color||'#b5c4cc',side:THREE.DoubleSide,shininess:28});
+  const object=new THREE.Mesh(geometry,material);object.userData.faceId=mesh.face_id;
+  return object;
+}
 function buildGeometry(){
   if(!meshGroup)return;
   disposeGroup(meshGroup);disposeGroup(overlayGroup);faceMeshes=[];
   for(const mesh of state.data.mesh||[]){
-    if(!mesh?.vertices?.length)continue;
-    const geometry=new THREE.BufferGeometry();geometry.setAttribute('position',new THREE.Float32BufferAttribute(mesh.vertices.flat(),3));geometry.setIndex(mesh.triangles.flat());geometry.computeVertexNormals();
-    const material=new THREE.MeshPhongMaterial({color:mesh.color||'#b5c4cc',side:THREE.DoubleSide,shininess:28});
-    const object=new THREE.Mesh(geometry,material);object.userData.faceId=mesh.face_id;meshGroup.add(object);faceMeshes.push(object);
+    const object=createFaceMesh(mesh);
+    if(object){meshGroup.add(object);faceMeshes.push(object);}
   }
   fitCamera();
 }
@@ -334,6 +343,7 @@ function refreshScene(){
   const similarity=state.data.diagnostics?.embedding_similarity?.[state.similarity]?.[state.activeFace];
   const showExternal = (state.holeMode || state.unifiedMode) && (state.stage === 'prediction' || state.stage === 'errors');
   const reviewing=review.active&&review.provisional.size>0&&state.selected.size>0&&reviewSelectionIds().length>0;
+  const cadFocused=!review.active&&cadChat.currentFocus.size>0;
   for(const mesh of faceMeshes){
     const id=mesh.userData.faceId,label=currentLabel(id),entry=geometry?candidateForFace(id):membership.get(id),selected=state.selected.has(id);
     let color=label===null||label<0?'#c7d0d6':label===24?'#788391':colorFor(label);
@@ -357,6 +367,18 @@ function refreshScene(){
     mesh.material.opacity=mesh.material.transparent?(reviewing?.10:.16):1;mesh.material.depthWrite=!mesh.material.transparent;
     mesh.material.clippingPlanes=$('clipping').checked?[new THREE.Plane(new THREE.Vector3(0,0,1),-Number($('clip-position').value)*extent*.6)]:[];
     mesh.visible=faceAllowed(id)&&(!$('isolate').checked||state.selected.size===0||selected);
+    if(cadFocused){
+      const cited=cadChat.currentFocus.has(id);
+      mesh.material.transparent=!cited;
+      mesh.material.opacity=cited?1:.20;
+      mesh.material.depthWrite=cited;
+      if(cited){
+        mesh.visible=true;
+        mesh.material.clippingPlanes=[];
+        mesh.material.color.set(cadEvidenceColor);
+        mesh.material.emissive.set('#673900');
+      }
+    }
   }
   disposeGroup(overlayGroup);
   const diagnostic=state.data.diagnostics,face=diagnostic?.faces?.find(f=>f.face_id===state.activeFace);
@@ -422,10 +444,12 @@ function renderLegend(compareFace){
   else items=[...new Set(state.data.per_face.filter(f=>faceAllowed(f.face_id)).map(f=>currentLabel(f.face_id)))].filter(i=>i!==null&&i>=0).slice(0,12).map(i=>[i===24?'#788391':colorFor(i),className(i)]);
   if ((state.holeMode || state.unifiedMode) && (state.stage === 'prediction' || state.stage === 'errors') &&
       [...state.selected].some(externalThreadAt)) items.push([externalHighlight, '选中外牙面']);
+  if(!review.active&&cadChat.currentFocus.size)items.push([cadEvidenceColor,'对话证据面']);
   $('legend').innerHTML=items.map(([color,label])=>`<span><i class="swatch" style="background:${color}"></i>${escapeHtml(label)}</span>`).join('');
 }
 function selectFace(id,multi=false){
   if(!faceAllowed(id))return;
+  cadChat.currentFocus.clear();
   candidateDisplay.selectedIndex=null;
   if(!multi)state.selected.clear();
   if(multi&&state.selected.has(id))state.selected.delete(id);else state.selected.add(id);
@@ -517,7 +541,9 @@ function holeParameters(parameters) {
     counterbore_diameter_mm:['扩孔直径','mm'], counterbore_depth_mm:['扩孔深度','mm'],
     bottom_tip_angle_deg:['钻尖夹角','°'], countersink_angle_deg:['埋头夹角','°'],
     bottom_depth_min_mm:['孔底最浅深度','mm'], bottom_depth_max_mm:['孔底最深深度','mm'],
-    taper_angle_deg:['锥壁夹角','°'], chamfer_size_mm:['倒角径向宽度','mm'], fillet_radius_mm:['孔口圆角半径','mm']
+    taper_angle_deg:['锥壁夹角','°'], chamfer_size_mm:['倒角径向宽度','mm'], fillet_radius_mm:['孔口圆角半径','mm'],
+    axis_offset_mm:['轴线偏置','mm'], min_diameter_mm:['最小直径','mm'], max_diameter_mm:['最大直径','mm'],
+    pitch_mm:['螺距','mm'], major_diameter_mm:['外牙大径','mm'], minor_diameter_mm:['外牙小径','mm']
   };
   const entries = Object.entries(parameters || {}).filter(([, value]) => Number.isFinite(value));
   const format = value => Number.isFinite(value) ? value.toLocaleString('zh-CN',{maximumFractionDigits:3}) : '—';
@@ -544,7 +570,8 @@ function holeParameters(parameters) {
     }).join('');
     const segments = parameters.axes.map((bore,index) => bore.segments?.length
       ? `<details class="hole-dimensions"><summary>孔道 ${index+1} 的分段尺寸</summary>${holeParameters({segments:bore.segments})}</details>` : '').join('');
-    html += `<details class="hole-dimensions"><summary>相交孔道（${parameters.axes.length} 支）</summary><div class="hole-table-wrap"><table><thead><tr><th>孔道</th><th>孔径范围 mm</th><th>轴向跨度 mm</th><th>轴向向量</th></tr></thead><tbody>${rows}</tbody></table></div>${segments}</details>`;
+    const channelLabel=Number.isFinite(parameters.axis_offset_mm)?'偏置孔道':'相交孔道';
+    html += `<details class="hole-dimensions"><summary>${channelLabel}（${parameters.axes.length} 支）</summary><div class="hole-table-wrap"><table><thead><tr><th>孔道</th><th>孔径范围 mm</th><th>轴向跨度 mm</th><th>轴向向量</th></tr></thead><tbody>${rows}</tbody></table></div>${segments}</details>`;
   }
   return html;
 }
@@ -560,6 +587,8 @@ function holeEvidence(evidence) {
     ['套筒端面', evidence.shoulder_face_ids],
     ['套筒外壁证据面', evidence.convex_sleeve_face_ids],
     ['贯通的轴向探测线', evidence.unobstructed_axial_rays],
+    ['贯通的偏置探测线', evidence.unobstructed_offset_rays],
+    ['偏置过渡面', evidence.transition_face_ids],
     ['轴对称过渡面', evidence.blend_transition_face_ids],
     ['内部锥形过渡面', evidence.internal_conical_transition_face_ids],
     ['轴向探针', evidence.axial_probe?.map(probe => probe.outside_clear ? '无阻挡' : '有阻挡').join(' / ')]
@@ -585,6 +614,8 @@ function holeEvidence(evidence) {
     two_axial_openings_match_the_trimmed_cylindrical_wall: '轴向两端开口与裁剪后的圆柱孔壁相接。',
     helical_bore_boundaries_match_on_two_radii: '孔壁两个不同半径处的螺旋边界具有一致的导程。',
     surrounding_material_confirms_internal_thread: '螺旋孔壁的径向外侧有实体材料。',
+    eccentric_opening_in_a_material_supported_shoulder: '有实体材料支撑的台阶上存在完整偏置开口。',
+    finite_clearance_rays_connect_the_apertures: '开口之间有限长度的探测线均处于孔腔。',
     axisymmetric_blend_bounded_by_two_coaxial_circular_edges: '轴对称过渡面连接两侧共轴的圆形截面。'
   };
   const reasons = (Array.isArray(evidence) ? evidence : evidence.notes) || [];
@@ -947,7 +978,8 @@ function renderViewMode(){
   $('annotation-panel').hidden=!review.active;
   $('edit-annotations').hidden=review.active||state.holeMode||!state.data;
   $('edit-annotations').disabled=queue.busy;
-  $('annotation-comparison').hidden=review.active||!state.data?.annotation_queue||!state.data.annotation_preview;
+  $('annotation-comparison').hidden=review.active||!state.data?.annotation_queue||!state.data.annotation_preview||
+    state.data.annotation_queue.blind_review===true;
   $('truth-control').hidden=review.active||state.holeMode||!state.data;
 }
 function switchReviewMode(showEditor=false){
@@ -1146,6 +1178,7 @@ function formatTimings(timings, reused) {
 }
 function acceptResult(data,keepTools=false){
   state.data=data;state.selected.clear();state.activeFace=null;state.labels=Array(data.num_faces).fill(null);state.members=Array(data.num_faces).fill(null);state.ignored=new Set();
+  acceptCadChatCurrent();
   const view=geometryView();
   candidateDisplay.layer=view?.suggested && view.candidates.length ? 'geometry':'query';
   candidateDisplay.selectedIndex=null;
@@ -1418,6 +1451,7 @@ $('locate-external-threads').onclick=()=>{
   const solid = state.solidById.get($('solid-filter').value);
   const faces = solid?.external_threads?.flatMap(profile=>profile.face_ids).filter(faceAllowed) || [];
   if (!faces.length) return;
+  cadChat.currentFocus.clear();
   state.selected = new Set(faces);
   state.activeFace = faces[0];
   if (state.stage !== 'prediction') document.querySelector('[data-stage="prediction"]').click();
@@ -1429,6 +1463,7 @@ $('face-list').onclick=e=>{const button=e.target.closest('[data-face]');if(butto
 function selectInstance(index){
   const instance=currentInstances()[index];
   if(!instance)return;
+  cadChat.currentFocus.clear();
   candidateDisplay.selectedIndex=displayingCandidates()?index:null;
   const faces=instance.face_ids.filter(faceAllowed);
   state.selected=new Set(faces);state.activeFace=faces[0]??null;
@@ -1494,8 +1529,15 @@ function enableHoleMode() {
 $('drop').disabled = true;
 $('file').disabled = true;
 fetch('/api/model').then(r=>{if(!r.ok)throw Error(r.statusText);return r.json();}).then(model=>{
-  state.taxonomy=model.taxonomy;$('model-tag').textContent=`${model.ckpt} · ${model.model_variant} · ${model.device}`;
+  state.taxonomy=model.taxonomy;
+  const checkpointLabel = model.checkpoint_profile === 'frozen_18000_candidate' ? '18k 冻结研究候选' : model.ckpt;
+  $('model-tag').textContent=`${checkpointLabel} · ${model.model_variant} · ${model.device}`;
+  $('model-tag').title=model.ckpt;
+  $('agent-workspace-link').hidden = !model.agent_workspace;
   state.unifiedMode = model.model_variant === 'unified';
+  cadChat.enabled = Boolean(model.cad_chat?.enabled);
+  cadChat.model = model.cad_chat?.model || '';
+  updateCadChatControls();
   queue.previewDefault=Boolean(model.annotation_preview_default);
   if (state.unifiedMode) {
     $('workspace-title').textContent = '统一加工特征识别工作台';
@@ -1512,4 +1554,5 @@ fetch('/api/model').then(r=>{if(!r.ok)throw Error(r.statusText);return r.json();
   $('drop').disabled = false;
   $('file').disabled = false;
 }).catch(error=>{$('model-tag').textContent='引擎连接失败：'+error.message;});
+initCadChatHandlers();
 init3D();

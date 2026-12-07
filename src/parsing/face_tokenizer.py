@@ -11,6 +11,7 @@
 """
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 import numpy as np
@@ -88,6 +89,31 @@ def extract_part_preprocessing_inputs(
         probe_features=probe_features.astype(np.float32),
         ray_trace=fov_prober.trace if diagnostics else None,
     )
+
+
+def solid_normalized_geo(parsed, owners):
+    """Re-express the analytic face stream in each uniquely assigned solid's scale."""
+    by_solid = {}
+    for face_id, owner in enumerate(owners):
+        if owner is not None:
+            by_solid.setdefault(owner, []).append(face_id)
+    result = parsed.geo_features.astype(np.float32, copy=True)
+    for ids in by_solid.values():
+        if len(ids) == parsed.num_faces:
+            break
+        areas = parsed.face_areas[ids]
+        total = max(float(areas.sum()), 1e-8)
+        scale = math.sqrt(max(total / 6, 1e-6))
+        center = (parsed.face_centroids[ids] * areas[:, None]).sum(0) / total
+        result[ids, 10] = areas / total
+        result[ids, 11] = np.log1p(areas / scale**2)
+        result[ids, 12] = np.linalg.norm(parsed.face_centroids[ids] - center, axis=1) / scale
+        for index in (13, 14, 16, 17):
+            result[ids, index] *= scale / parsed.characteristic_scale
+        result[ids, 15] *= (scale / parsed.characteristic_scale)**2
+        for index in (20, 21, 26):
+            result[ids, index] *= parsed.characteristic_scale / scale
+    return result
 
 
 class InnovativeFaceTokenizer(nn.Module):

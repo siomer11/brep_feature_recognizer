@@ -71,7 +71,7 @@ def manifest_digest(path: str | Path) -> str:
 
 
 def load_manifest_samples(path: str | Path, split: str, cache_dir: str | Path | None = None,
-                          *, geometry=False, assembly_scope="whole") -> list[dict]:
+                          *, geometry=False, assembly_scope="whole", solid_geo_normalization=False) -> list[dict]:
     """Load exactly one split, verifying saved hashes and face mapping on load."""
     if split not in {"train", "val", "test"}:
         raise ValueError("split must be train, val or test")
@@ -93,14 +93,16 @@ def load_manifest_samples(path: str | Path, split: str, cache_dir: str | Path | 
             if record.get(hash_key) and file_sha256(source_path) != record[hash_key]:
                 raise ValueError(f"Source changed after audit: {record['part_id']} {key}")
             paths.append(source_path)
-        sample = load_instance_sample(paths[0], paths[1], cache_dir)
+        preprocessing = {"solid_geo_normalization": True} if solid_geo_normalization else {}
+        sample = load_instance_sample(paths[0], paths[1], cache_dir, **preprocessing)
         if geometry:
             from .unified_data import add_geometry_evidence
             add_geometry_evidence(sample, cache_dir)
         sample["manifest_part_id"] = record["part_id"]
         sample["manifest_split"] = split
         sample["family_id"] = record.get("family_id")
-        if split == 'test' and manifest.get('source') == 'parametric_assembly_benchmark':
+        if split == 'test' and manifest.get('source') in ('parametric_assembly_benchmark',
+                                                         'parametric_complex_assembly_benchmark'):
             sample['assembly_benchmark_labels'] = json.loads(paths[1].read_text(encoding='utf-8-sig'))
         if assembly_scope == "solid":
             sample["scopes"] = solid_samples(sample)
@@ -285,7 +287,7 @@ def select_subtype_threshold(predictions, samples, variant, thresholds, trained_
 
 
 def train_epoch(model, samples, optimizer, device, *, seed, accumulation_steps=4, boundary_weight=1.0,
-                freeze_backbone=False):
+                freeze_backbone=False, hole_separation_weight=0.0):
     if accumulation_steps < 1 or not samples:
         raise ValueError("Training requires samples and positive accumulation_steps")
     model.train()
@@ -302,7 +304,9 @@ def train_epoch(model, samples, optimizer, device, *, seed, accumulation_steps=4
             semantic_only = model.variant == "semantic"
             loss = instance_loss(outputs, sample["gt_face_labels"],
                                  None if semantic_only else sample["gt_instances"],
-                                 None if semantic_only else sample["gt_inst_matrix"], boundary_weight=boundary_weight)
+                                 None if semantic_only else sample["gt_inst_matrix"], boundary_weight=boundary_weight,
+                                 hole_separation_weight=hole_separation_weight,
+                                 reviewed_hole_pairs=sample.get("reviewed_hole_pairs"))
             if not torch.isfinite(loss["total"]):
                 raise ValueError(f"Non-finite loss for {sample.get('part_name')}")
             (loss["total"] / len(chunk)).backward()
@@ -339,34 +343,45 @@ def train_from_manifest(args):
     unified = args.variant == "unified"
     report_holes = unified or getattr(args, "hole_metrics", False)
     assembly_scope = getattr(args, "assembly_scope", None) or "whole"
+    solid_geo_normalization = getattr(args, "solid_geo_normalization", False)
+    multiscale_attention = getattr(args, "multiscale_physical_attention", False)
+    if getattr(args, "initialize_query", None) and (solid_geo_normalization or multiscale_attention):
+        raise ValueError("Housing architecture ablations require a clean initialization")
+    load_options = dict(geometry=unified, assembly_scope=assembly_scope)
+    if solid_geo_normalization:
+        load_options['solid_geo_normalization'] = True
     primary = read_manifest(args.manifest)
     supplement_path = getattr(args, "subtype_supplement_manifest", None)
+    supplement_repeats = getattr(args, "supplement_repeats", 1)
+    if type(supplement_repeats) is not int or supplement_repeats < 1:
+        raise ValueError("Supplement repeats must be a positive integer")
+    if supplement_repeats != 1 and not supplement_path:
+        raise ValueError("Repeating samples requires a subtype supplement manifest")
     if supplement_path:
         from .subtype_supplement import require_subtype_labels, validate_supplement
 
         supplement = read_manifest(supplement_path)
         validate_supplement(primary, supplement)
-    train_all = load_manifest_samples(args.manifest, "train", args.cache_dir, geometry=unified,
-                                      assembly_scope=assembly_scope)
-    validation = load_manifest_samples(args.manifest, "val", args.cache_dir, geometry=unified,
-                                       assembly_scope=assembly_scope)
+    train_all = load_manifest_samples(args.manifest, "train", args.cache_dir, **load_options)
+    validation = load_manifest_samples(args.manifest, "val", args.cache_dir, **load_options)
     if not train_all or not validation:
         raise ValueError("Training requires nonempty train and val splits; no test fallback is permitted")
     training = nested_training_subset(train_all, args.label_fraction, args.seed)
     subtype_validation = validation
     supplement_provenance = None
+    supplemental_scopes = []
     if supplement_path:
-        extra_training = load_manifest_samples(supplement_path, "train", args.cache_dir, geometry=unified,
-                                               assembly_scope=assembly_scope)
-        subtype_validation = load_manifest_samples(supplement_path, "val", args.cache_dir, geometry=unified,
-                                                   assembly_scope=assembly_scope)
+        extra_training = load_manifest_samples(supplement_path, "train", args.cache_dir, **load_options)
+        subtype_validation = load_manifest_samples(supplement_path, "val", args.cache_dir, **load_options)
         extra_selected = nested_training_subset(extra_training, args.label_fraction, args.seed)
         require_subtype_labels(extra_selected, 'selected train subset')
         require_subtype_labels(subtype_validation, 'val')
+        supplemental_scopes = [scope for sample in extra_selected for scope in sample.get('scopes', (sample,))]
         supplement_provenance = dict(
             manifest_digest=manifest_digest(supplement_path), manifest_sha256=file_sha256(supplement_path),
             source=supplement.get('source', 'unspecified'),
             base_training_parts=len(training), supplemental_training_parts=len(extra_selected),
+            repeats_per_epoch=supplement_repeats,
             subtype_validation_parts=len(subtype_validation),
             train_part_ids=[sample['manifest_part_id'] for sample in extra_selected],
             val_part_ids=[sample['manifest_part_id'] for sample in subtype_validation],
@@ -378,6 +393,7 @@ def train_from_manifest(args):
         training += extra_selected
     validation_lineage = validation if subtype_validation is validation else validation + subtype_validation
     scoped_training = [scope for sample in training for scope in sample.get("scopes", (sample,))]
+    scoped_training.extend(supplemental_scopes * (supplement_repeats - 1))
     train_all_hashes = {file_sha256(sample["step_path"]) for sample in train_all}
     validation_hashes = {file_sha256(sample["step_path"]) for sample in validation_lineage}
     if train_all_hashes & validation_hashes:
@@ -387,6 +403,10 @@ def train_from_manifest(args):
     num_queries = required_num_queries(counts, args.num_queries)
     backbone_kwargs = {"separate_relations": args.separate_relations,
                        "use_absolute_position": not args.no_absolute_position}
+    if solid_geo_normalization:
+        backbone_kwargs['solid_geo_normalization'] = True
+    if multiscale_attention:
+        backbone_kwargs['multiscale_physical_attention'] = True
     decoder_layers = 3
     if getattr(args, "compact", False):
         backbone_kwargs.update(token_dim=64, gat_layers=1, tf_layers=1)
@@ -518,13 +538,17 @@ def train_from_manifest(args):
     final = evaluate_cached_predictions(collect_predictions(model, validation, device), validation,
         args.variant, checkpoint["thresholds"], diagnostics=True,
         report_holes=report_holes, trained_subtypes=calibration['validated_class_ids'])
+    complex_validation = bool(supplement_path and supplement.get('source') == 'parametric_complex_assembly_benchmark')
     if unified:
         final['hole_subtype_calibration'] = calibration
-        if subtype_validation is not validation and calibration['status'] == 'validated':
-            subtype_report = evaluate_cached_predictions(
-                collect_predictions(model, subtype_validation, device), subtype_validation,
-                args.variant, checkpoint['thresholds'], trained_subtypes=calibration['validated_class_ids'])
-            final['supplemental_subtype_validation'] = subtype_report['holes']['subtypes']
+    if subtype_validation is not validation and (complex_validation or calibration['status'] == 'validated'):
+        subtype_report = evaluate_cached_predictions(
+            collect_predictions(model, subtype_validation, device), subtype_validation,
+            args.variant, checkpoint['thresholds'], report_holes=True, trained_subtypes=calibration['validated_class_ids'])
+        final['supplemental_subtype_validation'] = subtype_report['holes']['subtypes']
+        if complex_validation:
+            final['complex_housing_validation'] = dict(pq=subtype_report['instances']['pq'],
+                                                       hole_f1_50=subtype_report['holes']['instances']['f1_50'])
     final.update({"split": "val", "provenance": provenance, "checkpoint_epoch": checkpoint["epoch"],
                   "assembly_scope": assembly_scope})
     save_json(output_dir / "best_val_report.json", final)
@@ -556,6 +580,8 @@ def evaluate_test_from_manifest(args):
     load_options = {"geometry": True} if geometry else {}
     if assembly_scope == "solid":
         load_options["assembly_scope"] = assembly_scope
+    if checkpoint["model_config"].get("backbone_kwargs", {}).get("solid_geo_normalization", False):
+        load_options["solid_geo_normalization"] = True
     samples = load_manifest_samples(args.manifest, "test", args.cache_dir, **load_options)
     if not samples:
         raise ValueError("Locked test split is empty")

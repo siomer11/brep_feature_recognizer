@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>CAD Agent 工作空间</title>
+  <link rel="stylesheet" href="/static/workspace.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+      <div><strong>CAD Agent</strong><span>加工特征工作空间</span></div>
+    </div>
+    <nav class="top-nav" aria-label="工作台导航">
+      <a href="/workspace" aria-current="page">Agent 工作空间</a>
+      <a href="/">识别与标注工作台 <span aria-hidden="true">↗</span></a>
+    </nav>
+    <div class="connection" id="connection"><i></i><span>连接中</span></div>
+  </header>
+
+  <div class="agent-grid" id="agent-grid">
+    <aside class="catalog" aria-label="项目资源">
+      <header class="catalog-toolbar"><strong>项目资源</strong><button id="collapse-catalog" class="icon-button" type="button" aria-controls="catalog-content" aria-expanded="true" aria-label="收起项目栏" title="收起项目栏">«</button></header>
+      <div id="catalog-content" class="catalog-content">
+        <section>
+          <div class="catalog-heading"><h2>项目</h2><button id="new-project" class="icon-button" aria-label="新建项目" title="新建项目">+</button></div>
+          <div id="project-list" class="record-list"></div>
+        </section>
+        <section id="asset-section" hidden>
+          <div class="catalog-heading"><h2>零件</h2><button id="upload-step" class="icon-button" aria-label="导入 STEP" title="导入 STEP">+</button></div>
+          <input id="step-file" type="file" accept=".step,.stp" hidden>
+          <div id="part-list" class="record-list"></div>
+          <p id="storage-location" class="storage-location" hidden></p>
+        </section>
+        <section id="task-section" hidden>
+          <div class="catalog-heading"><h2>任务历史</h2><button id="new-task" class="icon-button" aria-label="新建任务" title="新建任务">+</button></div>
+          <div id="task-list" class="record-list"></div>
+        </section>
+        <div id="catalog-status" class="catalog-status" role="status"></div>
+      </div>
+    </aside>
+
+    <main class="agent-main" aria-labelledby="task-title">
+      <header class="task-heading">
+        <div>
+          <div class="breadcrumb" id="project-crumb">工作空间</div>
+          <h1 id="task-title">新建项目</h1>
+        </div>
+        <div class="task-actions">
+          <button id="recognize" type="button" disabled>运行识别</button>
+          <button id="reload-task" class="icon-button" type="button" aria-label="刷新任务" title="刷新任务" disabled>↻</button>
+        </div>
+      </header>
+      <div class="timeline" id="timeline" aria-label="任务进度和对话">
+        <div id="timeline-entries"></div>
+        <section id="workspace-empty" class="workspace-empty">
+          <span class="empty-glyph" aria-hidden="true">⌑</span>
+          <h2 id="empty-title">开始分析 STEP</h2>
+          <p id="empty-instruction">创建项目并导入零件，随后可以查看几何证据、提出问题或比较对照件。</p>
+          <button id="empty-action" class="primary" type="button">新建项目</button>
+        </section>
+      </div>
+      <form class="composer" id="composer" aria-label="CAD 问答">
+        <div class="composer-suggestions" id="composer-suggestions" aria-label="问题示例">
+          <button type="button" data-prompt="解释选中孔道的孔型、几何尺寸和依据。">解释孔道</button>
+          <button type="button" data-prompt="检查查询掩码是否合并了多个孔，列出相关面。">检查识别冲突</button>
+          <button type="button" data-prompt="为选中区域的错并生成拆分草稿。">建议拆分</button>
+          <button type="button" data-needs-reference data-prompt="在对照件中搜索与所选孔相似的特征。">查找相似特征</button>
+        </div>
+        <label class="sr-only" for="question">关于 STEP 的问题</label>
+        <textarea id="question" placeholder="询问零件的孔型、尺寸、连通性或识别冲突…" rows="2" maxlength="1000" disabled></textarea>
+        <div class="composer-footer">
+          <span id="composer-context">请先导入 STEP</span>
+          <button id="send-question" class="primary" type="submit" disabled>提交 <span aria-hidden="true">↑</span></button>
+        </div>
+        <p id="composer-status" class="status-text" role="status"></p>
+      </form>
+    </main>
+
+    <div id="evidence-resizer" class="evidence-resizer" role="separator" tabindex="0" aria-label="调整几何证据宽度" aria-orientation="vertical" aria-controls="evidence"></div>
+    <aside class="evidence" id="evidence" aria-labelledby="evidence-title">
+      <header class="evidence-header">
+        <div><h2 id="evidence-title">几何证据</h2><p id="evidence-subtitle">运行识别后查看零件</p></div>
+        <div class="evidence-actions">
+          <button id="expand-evidence" class="icon-button" type="button" aria-label="展开几何证据" title="展开几何证据" aria-pressed="false">⤢</button>
+          <button id="collapse-evidence" class="icon-button" type="button" aria-controls="evidence-body" aria-expanded="true" aria-label="收起几何证据" title="收起几何证据">−</button>
+        </div>
+      </header>
+      <div id="evidence-body" class="evidence-body">
+        <div class="model-tabs" id="model-tabs" aria-label="查看模型">
+          <button type="button" data-scope="current" aria-pressed="true">当前模型</button>
+          <button type="button" data-scope="reference" aria-pressed="false">对照模型</button>
+        </div>
+        <div id="evidence-layers" class="evidence-layers" role="group" aria-label="证据图层" hidden>
+          <button type="button" data-layer="model" aria-pressed="true">模型</button>
+          <button type="button" data-layer="query" aria-pressed="false">原始查询</button>
+          <button type="button" data-layer="geometry" aria-pressed="false">孔几何候选</button>
+          <button id="confirmed-layer" type="button" data-layer="confirmed" aria-pressed="false" hidden>人工确认</button>
+        </div>
+        <div id="evidence-view" class="evidence-view">
+          <div id="view-canvas" class="view-canvas"></div>
+          <div id="view-placeholder" class="view-placeholder">
+            <span class="viewport-glyph" aria-hidden="true">⌑</span>
+            <span id="view-message">尚无模型</span>
+          </div>
+          <div id="view-hud" class="view-hud" hidden><span>STEP</span><span id="view-face-count"></span></div>
+        </div>
+        <div class="viewer-toolbar">
+          <span id="view-selection" aria-live="polite">点击面可选中，按住 Shift 增选</span>
+          <button id="clear-focus" type="button" disabled>清除</button>
+          <button id="fit-view" type="button" disabled>适配视图</button>
+        </div>
+        <div id="proposal-view" class="proposal-view" hidden>
+          <div class="panel-label">方案预览 <button id="close-proposal-preview" type="button">返回模型</button></div>
+          <div id="proposal-tabs" class="proposal-tabs" aria-label="方案面集">
+            <button type="button" data-mode="before" aria-pressed="false">修改前</button>
+            <button type="button" data-mode="after" aria-pressed="false">修改后</button>
+            <button type="button" data-mode="diff" aria-pressed="true">差异</button>
+          </div>
+          <p id="proposal-legend"></p>
+        </div>
+        <details id="draft-history" class="draft-history" hidden>
+          <summary>草稿版本</summary>
+          <div id="draft-entries"></div>
+        </details>
+        <div id="evidence-caption" class="evidence-caption" role="status"></div>
+      </div>
+    </aside>
+  </div>
+
+  <dialog id="name-dialog">
+    <form id="name-form" class="name-form">
+      <h2 id="name-title">新建项目</h2>
+      <label id="name-label" for="record-name">项目名称</label>
+      <input id="record-name" type="text" maxlength="80" required>
+      <p id="name-status" class="status-text" role="status"></p>
+      <div class="dialog-actions">
+        <button id="close-name" type="button">取消</button>
+        <button id="save-name" class="primary" type="submit">创建</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/static/vendor/three.min.js"></script>
+  <script src="/static/vendor/OrbitControls.js"></script>
+  <script src="/static/workspace.js"></script>
+</body>
+</html>

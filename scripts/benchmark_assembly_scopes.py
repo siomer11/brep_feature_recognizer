@@ -32,7 +32,7 @@ def profile(path, checkpoint, device, repeats, diagnostics, verify_optimized, pu
 
     from src.inference import InferenceEngine
 
-    baseline = InferenceEngine(checkpoint, device, 'unified')
+    baseline = InferenceEngine(checkpoint, device, 'unified', assembly_scope='whole')
     optimized = InferenceEngine(checkpoint, device, 'unified', assembly_scope='solid',
                                 direct_local_graph=True, fast_face_preprocessing=True)
     config = dict(part=path.name, part_sha256=file_sha256(path), checkpoint_sha256=file_sha256(checkpoint),

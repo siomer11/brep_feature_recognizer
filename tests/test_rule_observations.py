@@ -63,7 +63,12 @@ def test_unresolved_masks_use_measured_axes_for_diagnostic_view_only():
     assert result['candidates'][0]['subtype_label'] == '孔型未确认'
     assert result['candidates'][1]['query_overlaps'][0]['iou'] == .1
     assert view([])['reason'] == 'no_query_instances'
-    assert not view([dict(query[0], face_ids=[0, 1])])['suggested']
+    aligned = view([dict(query[0], face_ids=[0, 1])])
+    assert not aligned['suggested']
+    assert aligned['alignment'] == dict(candidate_count=2, matched_count=1, matched_candidate_ids=[0])
+    mixed = view([dict(query[0], face_ids=[0, 1, 2, 3]), dict(class_id=11, solid_id=3, face_ids=[4])])
+    assert not mixed['suggested']
+    assert mixed['alignment']['matched_count'] == 0
     for general_class in (2, 3, 4, 11):
         assert not view([dict(query[0], class_id=general_class)])['suggested']
     parent['axis_candidates'] = []

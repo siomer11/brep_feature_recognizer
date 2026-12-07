@@ -42,6 +42,33 @@ def test_independent_coaxial_blind_holes_stay_separate_across_material():
     assert [item['parameters']['depth_mm'] for item in instances] == [8., 8.]
 
 
+@pytest.mark.parametrize('both_ends', [False, True], ids=['single', 'double'])
+def test_counterbore_depth_only_spans_continuous_enlargement(both_ends):
+    part = Generator._cut_tool(stock(), cylinder((0, 0, -1), (0, 0, 1), 3, 27))
+    part = Generator._cut_tool(part, cylinder((0, 0, -1), (0, 0, 1), 5, 3))
+    if both_ends:
+        part = Generator._cut_tool(part, cylinder((0, 0, 26), (0, 0, -1), 5, 4))
+
+    instance, = recognize_holes(parse(part))
+    assert instance['class_id'] == FeatureType.COUNTERBORE_HOLE
+    params = instance['parameters']
+    assert params['is_through']
+    assert params['diameter_mm'] == 6.
+    assert params['depth_mm'] == 25.
+    assert params['counterbore_diameter_mm'] == 10.
+    sections = params['counterbore_sections']
+    assert all(section['diameter_mm'] == 10. for section in sections)
+    assert sorted(section['depth_mm'] for section in sections) == ([2., 3.] if both_ends else [2.])
+    if both_ends:
+        assert 'counterbore_depth_mm' not in params
+        first, second = sections
+        assert first['start_mm'] == 0.
+        assert second['end_mm'] == 25.
+        assert second['start_mm'] - first['end_mm'] == 20.
+    else:
+        assert params['counterbore_depth_mm'] == 2.
+
+
 def test_orthogonal_crossing_joins_both_sides_of_a_split_bore():
     part = Generator._cut_tool(stock(), cylinder((0, 0, -1), (0, 0, 1), 5, 28))
     part = Generator._cut_tool(part, cylinder((-26, 0, 12), (1, 0, 0), 3, 52))

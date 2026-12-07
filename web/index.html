@@ -9,7 +9,7 @@
 <section class="upload-panel">
   <button id="drop" class="drop-zone" type="button"><strong>打开 STEP 零件</strong><span>也可拖入 .step / .stp</span></button><input id="file" type="file" accept=".step,.stp" hidden>
   <details id="queue-panel" class="disclosure queue-disclosure" hidden>
-    <summary>零件队列</summary>
+    <summary>标注与复核队列</summary>
     <div class="queue-panel">
     <label for="annotation-queue" class="sr-only">实际零件标注队列</label>
     <label for="queue-search" class="sr-only">查找队列零件</label><input id="queue-search" type="search" placeholder="查找文件名或来源">
@@ -41,6 +41,8 @@
   <div class="actions">
     <button id="annotation-comparison" type="button" hidden>运行识别</button>
     <button id="toggle-review" type="button" class="primary-action" aria-controls="provisional-navigation annotation-panel" hidden>进入复核</button>
+    <button id="download-result" type="button" hidden>导出结果</button>
+    <button id="open-cad-chat" type="button" aria-controls="cad-chat" aria-expanded="false" hidden>模型对话</button>
   </div>
 </section>
 <section id="recognition-layers" class="recognition-layers" aria-label="识别结果来源" hidden>
@@ -51,10 +53,10 @@
   <span id="layer-note" role="status"></span>
 </section>
 <details id="view-tools" class="disclosure view-tools">
-  <summary>工具</summary>
+  <summary>视图工具与诊断</summary>
   <nav id="stages" class="stages" aria-label="推理阶段" hidden><button data-stage="prediction" class="active">识别结果</button><button data-stage="geometry">几何解析</button><button data-stage="local">局部感知</button><button data-stage="encoding"><span id="encoding-stage-label">拓扑编码</span></button><button data-stage="errors"><span id="evidence-stage-label">误差诊断</span></button></nav>
   <div class="controls" id="render-controls" hidden><label>着色<select id="color-mode"><option value="semantic">语义类别</option><option value="method" hidden>加工方法</option><option value="instance">独立实例</option></select></label><label id="truth-control" hidden>结果<select id="result-source"><option value="prediction">预测</option><option value="truth">真值</option><option value="annotation">人工标注草稿</option></select></label><label><input id="transparent-stock" type="checkbox"><span id="background-label">透明基体</span></label><label><input id="isolate" type="checkbox">隔离选择</label><label><input id="clipping" type="checkbox">剖切</label><input id="clip-position" type="range" min="-1" max="1" step="0.01" value="0" aria-label="剖切位置" disabled></div>
-  <div class="actions"><button id="reset-camera" type="button" hidden>适配视图</button><button id="screenshot" type="button" hidden>截图</button><button id="download-result" type="button" hidden>导出结果</button><button id="edit-annotations" type="button" hidden>编辑标注</button><label id="upload-gt" class="upload-gt">参考标注<input id="truth-file" type="file" accept=".json"></label></div>
+  <div class="actions"><button id="reset-camera" type="button" hidden>适配视图</button><button id="screenshot" type="button" hidden>截图</button><button id="edit-annotations" type="button" hidden>编辑标注</button><label id="upload-gt" class="upload-gt">参考标注<input id="truth-file" type="file" accept=".json"></label><a id="agent-workspace-link" href="/workspace" hidden>Agent 工作空间</a></div>
 </details>
 <div id="provisional-navigation" class="provisional-navigation" role="group" aria-label="顺序复核" hidden>
   <div class="provisional-current"><span id="provisional-position" role="status"></span><button id="next-provisional" type="button">跳过</button><button id="approve-provisional" type="button" title="保存当前草稿并高亮下一项">确认并继续</button></div>
@@ -83,6 +85,36 @@
     <div class="annotation-footer"><span id="annotation-progress">已确认 0 / 0 面</span><button id="save-annotation" hidden>保存队列标注</button><button id="export-annotation">导出标注 JSON</button></div>
   </details>
 </section>
-</main></div>
-<script src="/static/vendor/three.min.js"></script><script src="/static/vendor/OrbitControls.js"></script><script src="/static/app.js"></script>
+</main>
+<aside id="cad-chat" class="cad-chat" aria-labelledby="cad-chat-title" hidden>
+  <header class="cad-chat-header"><h2 id="cad-chat-title">模型对话</h2><button id="close-cad-chat" type="button" aria-label="收起模型对话">收起</button></header>
+  <p id="cad-chat-current" class="cad-current"></p>
+  <p id="cad-chat-provider" class="cad-chat-provider" role="status"></p>
+  <div class="cad-chat-actions">
+    <button id="choose-cad-reference" type="button">添加对照 STEP</button>
+    <input id="cad-reference-file" type="file" accept=".step,.stp" aria-label="上传对照 STEP" hidden>
+    <button id="export-cad-chat" type="button" disabled>导出报告</button>
+    <button id="clear-cad-highlight" type="button">清除高亮</button>
+  </div>
+  <section id="cad-reference" class="cad-reference" aria-labelledby="cad-reference-name" hidden>
+    <div class="cad-reference-header"><h3 id="cad-reference-name"></h3><button id="clear-cad-reference" type="button">移除</button></div>
+    <div id="cad-reference-viewport" class="cad-reference-viewport" aria-label="对照件三维视图"></div>
+    <p id="cad-reference-status" role="status"></p>
+  </section>
+  <div id="cad-chat-log" class="cad-chat-log" role="log" aria-live="polite" aria-label="对话记录"></div>
+  <p id="cad-chat-status" class="cad-chat-status" role="status"></p>
+  <div id="cad-chat-prompts" class="cad-chat-prompts" role="group" aria-label="工艺问题示例">
+    <button data-cad-prompt="inspect" type="button">解释选中特征</button>
+    <button data-cad-prompt="connection" type="button">判断孔道连通</button>
+    <button data-cad-prompt="similar" type="button" data-needs-reference hidden>查找对照件中的相似特征</button>
+    <button data-cad-prompt="compare" type="button" data-needs-reference hidden>对比两件特征尺寸</button>
+  </div>
+  <form id="cad-chat-form" class="cad-chat-form">
+    <label for="cad-chat-question" class="sr-only">关于当前 STEP 的问题</label>
+    <textarea id="cad-chat-question" maxlength="800" rows="2" placeholder="例如：统计通孔，或解释选中的孔为什么是盲孔"></textarea>
+    <button id="send-cad-chat" class="primary-action" type="submit">发送</button>
+  </form>
+</aside>
+</div>
+<script src="/static/vendor/three.min.js"></script><script src="/static/vendor/OrbitControls.js"></script><script src="/static/cad_chat.js"></script><script src="/static/app.js"></script>
 </body></html>

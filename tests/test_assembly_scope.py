@@ -1,3 +1,5 @@
+import json
+import sys
 from pathlib import Path
 from dataclasses import replace
 
@@ -5,7 +7,7 @@ import pytest
 import torch
 
 from src.holes.evidence import HOLE_EVIDENCE_VERSION
-from src.inference import InferenceEngine
+from src.inference import InferenceEngine, create_inference_engine
 from src.instances.model import InstanceRecognizer
 
 
@@ -31,7 +33,7 @@ def assembly(tmp_path):
 
 
 @pytest.fixture
-def engine(tmp_path):
+def unified_checkpoint(tmp_path):
     torch.manual_seed(22)
     model = InstanceRecognizer(variant='unified', num_queries=3, decoder_layers=1,
                                backbone_kwargs=dict(token_dim=64, gat_layers=1, tf_layers=1))
@@ -43,7 +45,76 @@ def engine(tmp_path):
                                                   trusted_support_by_class={'0': 1, '10': 1},
                                                   true_positives_by_class={'0': 1, '10': 1}, validation_macro_f1=1.),
                     thresholds=dict(score_threshold=.5, mask_threshold=.5, subtype_threshold=.5)), path)
-    return InferenceEngine(path, device='cpu', model_variant='unified')
+    return path
+
+
+@pytest.fixture
+def engine(unified_checkpoint):
+    return InferenceEngine(unified_checkpoint, device='cpu', model_variant='unified')
+
+
+@pytest.fixture
+def solid_checkpoint(unified_checkpoint, tmp_path):
+    weights = torch.load(unified_checkpoint, weights_only=True)
+    weights['assembly_scope'] = 'solid'
+    checkpoint = tmp_path / 'solid.pt'
+    torch.save(weights, checkpoint)
+    return checkpoint
+
+
+def test_solid_checkpoint_supplies_default_scope(engine, assembly, solid_checkpoint):
+    assert engine.assembly_scope == engine.training_assembly_scope == 'whole'
+    solid = create_inference_engine(solid_checkpoint, device='cpu', model_variant='unified')
+    full = create_inference_engine(solid_checkpoint, device='cpu', model_variant='unified', assembly_scope='whole')
+    prepared = solid.prepare_part(assembly)
+    scoped_result = solid.infer_part(assembly, prepared=prepared)
+    whole_result = full.infer_part(assembly, prepared=prepared)
+    assert scoped_result['capabilities']['training_assembly_scope'] == 'solid'
+    assert (scoped_result['assembly_scope'], scoped_result['query_capacity']) == ('solid', 6)
+    assert (whole_result['assembly_scope'], whole_result['query_capacity']) == ('whole', 3)
+    assert solid.infer_part(assembly, prepared=prepared, assembly_scope='whole')['instances'] == whole_result['instances']
+
+
+def test_cli_uses_checkpoint_scope_for_solid_optimizations(assembly, solid_checkpoint, tmp_path, monkeypatch):
+    from scripts.infer_step_mfcadpp import main
+
+    annotation = tmp_path / 'annotation.json'
+    annotation.write_text(json.dumps(dict(semantic_labels=[24] * 6, instances=[])), encoding='utf-8')
+    output = tmp_path / 'prediction.json'
+    monkeypatch.setattr(sys, 'argv', [
+        'infer_step_mfcadpp.py', '--input', str(assembly), '--ckpt', str(solid_checkpoint),
+        '--device', 'cpu', '--direct-local-graph', '--fast-face-preprocessing', '--output', str(output),
+        '--ground-truth', str(annotation),
+    ])
+    main()
+    result = json.loads(output.read_text(encoding='utf-8'))
+    assert result['assembly_scope'] == 'solid'
+    assert result['graph_origin'] == 'native_local'
+    assert result['face_preprocessing_backend'] == 'aabb'
+    assert result['evaluation_status'] == 'unbound_annotation_not_scored'
+    assert 'errors' not in result
+
+
+def test_unbound_annotation_remains_reference_after_normalized_replay(engine, assembly):
+    prepared = engine.prepare_part(assembly)
+    digest = prepared.part_sha256
+    annotation = dict(semantic_labels=[24] * prepared.prep.parsed.num_faces, instances=[])
+    unbound = engine.infer_part(assembly, prepared=prepared, ground_truth=annotation)
+    reference = unbound['ground_truth']
+    assert reference['complete'] and reference['part_sha256'] == digest
+    assert reference['source_part_sha256'] is None
+    assert reference['step_sha256_verified'] is False
+    replay = engine.infer_part(assembly, prepared=prepared, ground_truth=reference)
+    for result in (unbound, replay):
+        assert result['evaluation_status'] == 'unbound_annotation_not_scored'
+        assert 'errors' not in result
+    with pytest.raises(ValueError, match='annotation bound'):
+        engine.infer_part(assembly, prepared=prepared, ground_truth=dict(reference, review_confirmed=True))
+
+    bound = engine.infer_part(assembly, prepared=prepared, ground_truth=dict(annotation, part_sha256=digest))
+    assert bound['ground_truth']['source_part_sha256'] == digest
+    assert bound['ground_truth']['step_sha256_verified'] is True
+    assert 'errors' in bound and 'evaluation_status' not in bound
 
 
 def test_single_solid_matches_whole_exactly(engine):
@@ -57,6 +128,18 @@ def test_single_solid_matches_whole_exactly(engine):
                                       emitted_instances=len(whole['instances']), query_capacity=3)]
     assert solid['unassigned_face_ids'] == []
     assert solid['graph_origin'] == 'full'
+
+
+def test_shared_semantic_graph_includes_geometry_without_diagnostic_arrays(engine):
+    path = ROOT / 'data/synthetic_steps/part_010.step'
+    plain = engine.infer_part(path)
+    traced = engine.infer_part(path, diagnostics=True)
+    assert 'diagnostics' not in plain
+    graph = plain['semantic_graph']
+    assert graph == traced['semantic_graph']
+    candidates = [row for row in graph['features'] if row['source'] == 'geometry']
+    assert candidates and candidates[0]['parameters']['is_through'] is True
+    assert candidates[0]['face_ids'] == traced['diagnostics']['hole_geometry_view']['candidates'][0]['face_ids']
 
 
 def test_native_local_matches_induced_with_canonical_geometry(engine, assembly):

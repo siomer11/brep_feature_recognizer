@@ -26,8 +26,9 @@ def _merge_modeled_threads(instances, modeled):
     return sorted(combined + modeled, key=lambda instance: instance['face_ids'][0])
 
 
-def _attach_nested_bores(part, regions, owners, observations):
+def _attach_bore_profiles(part, regions, owners, observations):
     from .bore_profile import nested_bore_profiles
+    from .offset_passage import offset_bore_profiles
 
     by_solid = defaultdict(list)
     for rule_id, rule in enumerate(observations):
@@ -39,7 +40,12 @@ def _attach_nested_bores(part, regions, owners, observations):
             continue
         replacements = {}
         owned = [face for face in solid.face_ids if owners[face] == solid.solid_id]
-        for profile in nested_bore_profiles(part, solid, [entry[2] for entry in entries], owned):
+        rows = [entry[2] for entry in entries]
+        nested = nested_bore_profiles(part, solid, rows, owned)
+        offset = offset_bore_profiles(part, solid, rows, owned)
+        nested_faces = {i for profile in nested for i in profile['face_ids']}
+        profiles = nested + [profile for profile in offset if nested_faces.isdisjoint(profile['face_ids'])]
+        for profile in profiles:
             members = [entries[i] for i in profile['member_indices']]
             # Preserve each contributor even when both axes came from the same
             # intersection. The hole-system baseline still owns its original mask.
@@ -73,7 +79,7 @@ def recognize_hole_assembly(part, *, solid_partition=None):
                if all(owners[i] == region.solid_id for i in hole['face_ids'])]
     instances = _merge_modeled_threads(smooth, modeled)
     instances = annotate_mating_threads(part, instances, external)
-    _attach_nested_bores(part, regions, owners, instances)
+    _attach_bore_profiles(part, regions, owners, instances)
 
     counts = Counter(hole['solid_id'] for hole in instances)
     profiles_by_solid = {}
