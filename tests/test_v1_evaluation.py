@@ -26,6 +26,8 @@ def test_blind_snapshot():
     path = SAMPLES / "part_033.step"
     result = recognize(path, "blind", "cpu")
     Snapshot(path.name, path.read_bytes(), result)
+    assert result["semantic_graph"]["face_count"] == len(result["per_face"])
+    assert result["semantic_graph"]["schema_version"]
     assert not result["instances"] and not result["semantic_graph"]["features"]
     assert all(face["class_id"] is None for face in result["per_face"])
     with pytest.raises(ValueError):

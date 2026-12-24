@@ -41,6 +41,7 @@ def blind_part(step):
     """Use the canonical mesh without loading any recognizer or reference."""
     from src.dataset.public_benchmarks import MFINSTSEG_25_CLASSES, MFINSTSEG_CN_NAMES
     from src.annotation_preview import prepare_annotation_geometry
+    from src.semantics.graph import build_semantic_graph
 
     digest = hashlib.sha256(step.read_bytes()).hexdigest()
     result = prepare_annotation_geometry(step, digest).payload
@@ -49,9 +50,9 @@ def blind_part(step):
     for face in result["per_face"]:
         face.update(class_id=None, class_en="unlabeled", en="unlabeled", cn="未标", class_cn="未标")
     result.update(part=step.name, model_variant="blind",
-                  semantic_graph=dict(part_sha256=digest, features=[], relations=[], active_source="faces"),
                   desktop_profile=dict(mode="blind", checkpoint_sha256=None,
                                        classes=[MFINSTSEG_CN_NAMES[k] for k in MFINSTSEG_25_CLASSES]))
+    result["semantic_graph"] = build_semantic_graph(result)
     return result
 
 
