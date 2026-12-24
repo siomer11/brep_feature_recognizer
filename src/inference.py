@@ -411,7 +411,7 @@ class InferenceEngine:
         outputs["profile_status"] = "reviewed"
         return reviewed
 
-    def _predict_solids(self, p, g, groups, diagnostics, prepared):
+    def _predict_solids(self, p, g, groups, diagnostics, prepared, independent_masks=None):
         from src.encoding.local_graph import induce_graph
         from src.instances.decoding import decode_predictions
 
@@ -469,6 +469,9 @@ class InferenceEngine:
                 instances.append(instance)
             if "candidate_review" in local:
                 from src.instances.candidate_review import observation_rows
+                if independent_masks is not None:
+                    independent_masks.extend({ids[i] for i in row["face_ids"]}
+                                             for row in local["candidate_rows"] if row["independent"])
                 outputs.setdefault("feature_candidates", []).extend(
                     observation_rows(prepared.prep.parsed, local, solid_id, ids, query_offset))
             query_offset += len(local['query_class_logits'])
@@ -493,7 +496,7 @@ class InferenceEngine:
     @torch.no_grad()
     def infer_part(self, step_path, diagnostics=False, include_mesh=False, ground_truth=None, *,
                    prepared=None, assembly_scope=None, direct_local_graph=None, fast_face_preprocessing=None,
-                   measured_rules=None):
+                   measured_rules=None, independent_masks=None):
         from src.instances.decoding import decode_predictions, connected_components_instances
         from src.instances.metrics import evaluate_instances
         step_path = Path(step_path)
@@ -562,7 +565,7 @@ class InferenceEngine:
             fused = torch.cat([features["gat_tokens"], features["face_context"], p["geo"], p["loop_lrf"], p["probe"]], -1)
             outputs = dict(semantic_logits=self.model.cls_head(fused), **features)
         elif scoped_queries:
-            outputs, instances, perm = self._predict_solids(p, g, groups, diagnostics, prepared)
+            outputs, instances, perm = self._predict_solids(p, g, groups, diagnostics, prepared, independent_masks)
         else:
             outputs = self.model(p, g, perm_t, inv_t, diagnostics=diagnostics)
         probabilities = outputs["semantic_logits"].softmax(-1)
@@ -578,6 +581,9 @@ class InferenceEngine:
             if "candidate_review" in outputs:
                 from src.instances.candidate_review import observation_rows
                 solid_id, ids = next(iter(groups.items()))
+                if independent_masks is not None:
+                    independent_masks.extend({ids[i] for i in row["face_ids"]}
+                                             for row in outputs["candidate_rows"] if row["independent"])
                 instances = self._profile_scope(instances, outputs, ids, prep.parsed)
                 if "profile_status" in outputs:
                     outputs["profile_scopes"] = [dict(solid_id=solid_id, status=outputs["profile_status"],

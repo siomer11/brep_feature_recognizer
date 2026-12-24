@@ -11,8 +11,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--input', '-i', required=True)
     ap.add_argument('--ckpt')
+    ap.add_argument('--studio', choices=['unified', 'step', 'candidates'],
+                    help='Use the SHA-256 verified BRepStudio checkpoint')
     ap.add_argument('--output', '-o')
-    ap.add_argument('--model-variant', choices=['auto', 'semantic', 'boundary', 'query', 'hole', 'unified'], default='auto')
+    ap.add_argument('--model-variant', choices=['auto', 'semantic', 'boundary', 'query', 'hole', 'unified'])
     ap.add_argument('--assembly-scope', choices=['whole', 'solid'],
                     help='Override the checkpoint assembly scope (legacy default: whole)')
     ap.add_argument('--direct-local-graph', action='store_true', help='Build only the AAGs needed by solid scope')
@@ -22,6 +24,16 @@ def main():
     ap.add_argument('--ground-truth')
     ap.add_argument('--device')
     args = ap.parse_args()
+    if not args.model_variant and not args.ckpt and not args.studio:
+        args.studio = 'unified'
+    args.model_variant = args.model_variant or 'auto'
+    if args.studio:
+        from src.desktop.engine import checkpoint
+        if args.ckpt or args.model_variant not in ('auto', 'unified') or args.assembly_scope == 'whole':
+            ap.error('--studio requires solid scope and its own unified checkpoint')
+        args.ckpt = checkpoint(args.studio)
+        args.model_variant = 'unified'
+        args.assembly_scope = 'solid'
     if args.model_variant == 'unified' and not args.ckpt:
         ap.error('unified requires --ckpt with a unified checkpoint or a query checkpoint')
     try:

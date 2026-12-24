@@ -6,6 +6,7 @@ import sys
 import traceback
 
 from src.checkpoints import DEFAULT_UNIFIED_CHECKPOINT, DEFAULT_UNIFIED_CHECKPOINT_SHA256
+from src.checkpoints import STEP_CHECKPOINT, STEP_SHA256
 from src.checkpoints import FEATURE_CANDIDATE_CHECKPOINT, FEATURE_CANDIDATE_SHA256
 from src.checkpoints import PLATE_CHECKPOINT, PLATE_SHA256
 from src.checkpoints import PROFILE_CANDIDATE_CHECKPOINT, PROFILE_CANDIDATE_SHA256
@@ -14,12 +15,12 @@ ROOT = Path(__file__).resolve().parents[2]
 SAMPLES = ROOT / "data/synthetic_steps"
 MODES = {
     "unified": ("统一识别 · 18k", DEFAULT_UNIFIED_CHECKPOINT, DEFAULT_UNIFIED_CHECKPOINT_SHA256),
-    "step": ("阶梯增强 · 实验", Path("outputs/step_completion_20261214/step_completion.pt"),
-             "db9e7db18c44cd9d130a5c8f38905c054df07ae910f086645d1a6f915ac15e02"),
+    "step": ("阶梯增强 · 实验", STEP_CHECKPOINT, STEP_SHA256),
     "candidates": ("综合候选 · 实验", FEATURE_CANDIDATE_CHECKPOINT, FEATURE_CANDIDATE_SHA256),
     "profiles": ("轮廓复判 · 自动", PROFILE_CANDIDATE_CHECKPOINT, PROFILE_CANDIDATE_SHA256),
     "plate": ("轴向板件 · 26 类 · CPU", PLATE_CHECKPOINT, PLATE_SHA256),
     "hole": ("仅孔几何 · CPU", None, None),
+    "blind": ("独立盲标 · 仅显示原始面", None, None),
 }
 
 
@@ -36,11 +37,32 @@ def checkpoint(mode):
     return path
 
 
+def blind_part(step):
+    """Use the canonical mesh without loading any recognizer or reference."""
+    from src.dataset.public_benchmarks import MFINSTSEG_25_CLASSES, MFINSTSEG_CN_NAMES
+    from src.annotation_preview import prepare_annotation_geometry
+    from src.semantics.graph import build_semantic_graph
+
+    digest = hashlib.sha256(step.read_bytes()).hexdigest()
+    result = prepare_annotation_geometry(step, digest).payload
+    # The web preview loads diagnostics on demand. Desktop expects complete arrays.
+    del result["diagnostics"]
+    for face in result["per_face"]:
+        face.update(class_id=None, class_en="unlabeled", en="unlabeled", cn="未标", class_cn="未标")
+    result.update(part=step.name, model_variant="blind",
+                  desktop_profile=dict(mode="blind", checkpoint_sha256=None,
+                                       classes=[MFINSTSEG_CN_NAMES[k] for k in MFINSTSEG_25_CLASSES]))
+    result["semantic_graph"] = build_semantic_graph(result)
+    return result
+
+
 def recognize(step, mode, device, annotation=None, diagnostics=False):
     if not step.is_file() or step.suffix.lower() not in (".step", ".stp"):
         raise ValueError("请选择可读取的 .step 或 .stp 文件")
-    if annotation and mode in ("hole","plate"):
+    if annotation and mode in ("hole","plate","blind"):
         raise ValueError("请切换到通用 25 类识别模式后载入标注")
+    if mode == "blind":
+        return blind_part(step)
     gt = json.loads(annotation.read_text(encoding="utf-8-sig")) if annotation else None
     weights = checkpoint(mode)
     import torch
