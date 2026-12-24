@@ -242,9 +242,13 @@ class AgentWorkspace:
         return part
 
     def create_project(self, name):
-        row = dict(id=uuid4().hex, name=_text(name, '项目名称'), created_at=_now())
         with self._connection(write=True) as db:
-            db.execute('INSERT INTO projects VALUES (:id,:name,:created_at)', row)
+            return self._create_project(db, name)
+
+    @staticmethod
+    def _create_project(db, name):
+        row = dict(id=uuid4().hex, name=_text(name, '项目名称'), created_at=_now())
+        db.execute('INSERT INTO projects VALUES (:id,:name,:created_at)', row)
         return row
 
     def list_projects(self):
@@ -270,6 +274,10 @@ class AgentWorkspace:
             return {**project, 'parts': parts, 'tasks': tasks}
 
     def import_step(self, project_id, filename, payload):
+        with self._connection(write=True) as db:
+            return self._import_step(db, project_id, filename, payload)
+
+    def _import_step(self, db, project_id, filename, payload):
         filename = _text(filename, 'STEP 文件名', 255)
         if '/' in filename or '\\' in filename or not filename.lower().endswith(('.step', '.stp')):
             raise WorkspaceError(400, 'invalid_step', '请使用一个有效的 STEP 文件名。')
@@ -278,13 +286,12 @@ class AgentWorkspace:
         part = dict(id=uuid4().hex, project_id=project_id, filename=filename, part_sha256=_digest(payload),
                     revision_id=uuid4().hex, created_at=_now())
         self._check_access(part)
-        with self._connection(write=True) as db:
-            self._record(db, 'projects', project_id)
-            self._write_object('step', payload)
-            db.execute('''INSERT INTO parts VALUES (:id,:project_id,:filename,:part_sha256,:revision_id,:created_at)
-                          ON CONFLICT(project_id, filename, part_sha256) DO NOTHING''', part)
-            return dict(db.execute('''SELECT * FROM parts WHERE project_id=:project_id AND filename=:filename
-                                      AND part_sha256=:part_sha256''', part).fetchone())
+        self._record(db, 'projects', project_id)
+        self._write_object('step', payload)
+        db.execute('''INSERT INTO parts VALUES (:id,:project_id,:filename,:part_sha256,:revision_id,:created_at)
+                      ON CONFLICT(project_id, filename, part_sha256) DO NOTHING''', part)
+        return dict(db.execute('''SELECT * FROM parts WHERE project_id=:project_id AND filename=:filename
+                                  AND part_sha256=:part_sha256''', part).fetchone())
 
     def get_part(self, part_id, *, project_id=None):
         with self._connection() as db:
@@ -295,10 +302,13 @@ class AgentWorkspace:
         return part, self._read_object('step', part['part_sha256'])
 
     def create_task(self, project_id, title):
-        row = dict(id=uuid4().hex, project_id=project_id, title=_text(title, '任务名称'), created_at=_now())
         with self._connection(write=True) as db:
-            self._record(db, 'projects', project_id)
-            db.execute('INSERT INTO tasks VALUES (:id,:project_id,:title,:created_at)', row)
+            return self._create_task(db, project_id, title)
+
+    def _create_task(self, db, project_id, title):
+        row = dict(id=uuid4().hex, project_id=project_id, title=_text(title, '任务名称'), created_at=_now())
+        self._record(db, 'projects', project_id)
+        db.execute('INSERT INTO tasks VALUES (:id,:project_id,:title,:created_at)', row)
         return row
 
     def get_task(self, task_id, *, project_id=None):
@@ -728,6 +738,10 @@ class _RunContext:
         self._artifacts.append((artifact, data))
         return dict(artifact)
 
+    def _proposal_head(self, part_id, base):
+        with self._workspace._connection() as db:
+            return self._workspace._check_head(db, part_id, base)
+
     def save_proposal(self, part_id, recognition_artifact_id, draft, evidence):
         part = self._bind_part(part_id)
         result = self.artifact(recognition_artifact_id)
@@ -736,8 +750,7 @@ class _RunContext:
         if not isinstance(draft, dict):
             raise WorkspaceError(400, 'invalid_draft', '草稿建议必须是 JSON 对象。')
         base = draft.get('base_revision')
-        with self._workspace._connection() as db:
-            head = self._workspace._check_head(db, part_id, base)
+        head = self._proposal_head(part_id, base)
         patch = self._workspace._validated_draft(part, draft, result['payload'], head)
         proposal = dict(id=uuid4().hex, project_id=self.project_id, task_id=self.task_id, run_id=self.run_id,
                         part_id=part_id, recognition_artifact_id=recognition_artifact_id, base_draft_id=base,

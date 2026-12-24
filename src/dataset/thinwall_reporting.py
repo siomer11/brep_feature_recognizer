@@ -76,7 +76,7 @@ img{display:block;width:100%}.views{display:grid;grid-template-columns:1fr 1fr}.
     (root/'index.html').write_text('\n'.join(doc)+'\n',encoding='utf-8')
 
 
-def write_readme(root, rows):
+def write_readme(root, rows, batch=1):
     intro = '''# 有公开工业原型的薄壁单体 STEP
 
 数据集以公开照片、剖图、制造论文或原厂资料为依据，在 PythonOCC 中重新建模。每件为一个 B-Rep 实体，尺寸单位为毫米。公开的原型数据和自行设置的模型参数分栏记录。数据用于工艺特征识别、几何回归和演示。精度、表面质量与变形只有在公开案例有实测时才作为来源证据呈现。数据中的材料、测量建议和形貌要求供标注参考。
@@ -98,7 +98,7 @@ def write_readme(root, rows):
     lines.extend(['## 复现及识别','',
                   '在仓库 `brepfr` 环境安装 Pillow 后运行以下命令，选择空输出目录。','',
                   '```powershell',
-                  'python scripts/generate_sourced_thinwall_testset.py --output data/thinwall-rebuild --recognition-smoke',
+                  f'python scripts/generate_sourced_thinwall_testset.py --batch {batch} --output data/thinwall-rebuild --recognition-smoke',
                   '```','',
                   '若启用识别预检，`recognition_smoke.json` 记录当前仓库孔识别网页处理入口返回的面数和网格情况。准确率评价需要使用具体识别类表和独立复核后的标签。'])
     (root/'README.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')

@@ -128,67 +128,83 @@ def _recent_features(task, context, current, reference, graph):
     return tuple(recent) if len(recent) == 1 else ()
 
 
-def make_agent_executor(infer, reviewed_annotation, planner=None, planner_lock=None):
-    from .agent_actions import REVIEW_ACTIONS, build_agent_reports, execute_agent_action, prepare_agent_plan
+def publish_answer(context, task, inputs, current, reference, response):
+    """Bind final evidence and reports to the destination workspace without replanning."""
+    from .agent_actions import build_agent_reports
+    part = {'id': current['part_id']}
+    result = {'current_artifact_id': current['id'], 'reference_artifact_id': reference['id'] if reference else None}
+    patch = response.pop('proposal', None)
+    proposal = context.save_proposal(part['id'], current['id'], patch, response['citations']) if patch else None
+    result.update(response=response, proposal_id=proposal['id'] if proposal else None)
+    context.emit('reporting', {'status': response['status'], 'has_proposal': proposal is not None})
+    snapshots = {scope: {'id': artifact['id'], 'part_id': artifact['part_id'], 'sha256': artifact['sha256'],
+                         'part_sha256': artifact['payload']['part_sha256'], 'fingerprint': artifact['fingerprint']}
+                 for scope, artifact in (('current', current), ('reference', reference)) if artifact is not None}
+    reports = build_agent_reports({**task, 'question': inputs.get('question'), 'snapshots': snapshots,
+        'result': {**response, 'proposal_id': result['proposal_id']}, 'run_id': context.run_id}, context.events())
+    for output in ('markdown', 'json'):
+        artifact = context.save_artifact(f'report_{output}', reports[output], part_id=part['id'])
+        result[f'report_{output}_id'] = artifact['id']
+    return result
+
+
+def analyze_snapshots(context, task, inputs, current, reference, reviewed_annotation, planner=None, planner_lock=None):
+    """Run the same CAD tools on pinned snapshots, independent of how the answer is stored."""
+    from .agent_actions import REVIEW_ACTIONS, execute_agent_action, prepare_agent_plan
     from .cad_chat import CadChatError
 
+    if reference and reference['fingerprint'] != current['fingerprint']:
+        raise WorkspaceError(409, 'model_revision_mismatch', '两件的识别配置不同，请使用当前配置重新识别两件。')
+    graph = _graph(current)
+    reference_graph = _graph(reference) if reference else None
+    selected = inputs.get('selected_face_ids', [])
+    if any(face >= graph['face_count'] for face in selected):
+        raise ValueError('选面已超出当前识别快照，重新选择面后再运行。')
+    context.check_cancelled()
+    context.emit('planning', {'question': inputs.get('question'), 'action': inputs.get('action')})
+    if inputs.get('action'):
+        plan = {'action': inputs['action']}
+        provenance = {'source': 'deterministic', 'provider_attempted': False, 'reason': 'typed_action'}
+    else:
+        recent = _recent_features(task, context, current, reference, graph)
+        with planner_lock if planner_lock is not None else nullcontext():
+            context.check_cancelled()
+            plan, provenance = prepare_agent_plan(inputs['question'], graph, reference_graph=reference_graph,
+                selected_face_ids=selected, recent_feature_ids=recent, planner=planner, include_provenance=True)
+    context.check_cancelled()
+    context.emit('measuring', {'action': plan['action']})
+    part = {'id': inputs['current_part_id'], 'part_sha256': graph['part_sha256']}
+    annotation = None
+    if plan['action'] in REVIEW_ACTIONS or (plan['action'] == 'diagnose' and plan.get('scope') != 'reference'):
+        annotation = _annotation(part, context.current_draft(part['id']), reviewed_annotation)
+    response = execute_agent_action(graph, plan, reference_graph=reference_graph, selected_face_ids=selected,
+                                    annotation=annotation)
+    response['plan_provenance'] = provenance
+    _bind_evidence(response, current, reference, context.project_id)
+    explain = getattr(planner, 'explain', None)
+    if (explain and provenance['reason'] in ('accepted', 'literal_override') and
+            response['status'] in ('ok', 'ambiguous')):
+        context.emit('organizing', {'action': plan['action']})
+        with planner_lock if planner_lock is not None else nullcontext():
+            context.check_cancelled()
+            try:
+                response['explanation'] = explain(inputs['question'], response)
+            except (CadChatError, ValueError):
+                response['explanation'] = {'mode': 'grounded', 'paragraphs': []}
+    context.check_cancelled()
+    return response
+
+
+def make_agent_executor(infer, reviewed_annotation, planner=None, planner_lock=None):
     def execute(context, kind, inputs):
         current = _recognize(context, inputs, 'current', infer, reviewed_annotation)
         reference = _recognize(context, inputs, 'reference', infer, reviewed_annotation)
         result = {'current_artifact_id': current['id'], 'reference_artifact_id': reference['id'] if reference else None}
         if kind == 'recognize':
             return result
-        if reference and reference['fingerprint'] != current['fingerprint']:
-            raise WorkspaceError(409, 'model_revision_mismatch', '两件的识别配置不同，请使用当前配置重新识别两件。')
-        graph = _graph(current)
-        reference_graph = _graph(reference) if reference else None
-        selected = inputs.get('selected_face_ids', [])
-        if any(face >= graph['face_count'] for face in selected):
-            raise ValueError('选面已超出当前识别快照，重新选择面后再运行。')
-        context.check_cancelled()
         task = context.task()
-        context.emit('planning', {'question': inputs.get('question'), 'action': inputs.get('action')})
-        if inputs.get('action'):
-            plan = {'action': inputs['action']}
-            provenance = {'source': 'deterministic', 'provider_attempted': False, 'reason': 'typed_action'}
-        else:
-            recent = _recent_features(task, context, current, reference, graph)
-            with planner_lock if planner_lock is not None else nullcontext():
-                context.check_cancelled()
-                plan, provenance = prepare_agent_plan(inputs['question'], graph, reference_graph=reference_graph,
-                    selected_face_ids=selected, recent_feature_ids=recent, planner=planner, include_provenance=True)
-        context.check_cancelled()
-        context.emit('measuring', {'action': plan['action']})
-        part = {'id': inputs['current_part_id'], 'part_sha256': graph['part_sha256']}
-        annotation = None
-        if plan['action'] in REVIEW_ACTIONS or (plan['action'] == 'diagnose' and plan.get('scope') != 'reference'):
-            annotation = _annotation(part, context.current_draft(part['id']), reviewed_annotation)
-        response = execute_agent_action(graph, plan, reference_graph=reference_graph, selected_face_ids=selected,
-                                        annotation=annotation)
-        response['plan_provenance'] = provenance
-        _bind_evidence(response, current, reference, context.project_id)
-        explain = getattr(planner, 'explain', None)
-        if (explain and provenance['reason'] in ('accepted', 'literal_override') and
-                response['status'] in ('ok', 'ambiguous')):
-            context.emit('organizing', {'action': plan['action']})
-            with planner_lock if planner_lock is not None else nullcontext():
-                context.check_cancelled()
-                try:
-                    response['explanation'] = explain(inputs['question'], response)
-                except (CadChatError, ValueError):
-                    response['explanation'] = {'mode': 'grounded', 'paragraphs': []}
-        patch = response.pop('proposal', None)
-        proposal = context.save_proposal(part['id'], current['id'], patch, response['citations']) if patch else None
-        result.update(response=response, proposal_id=proposal['id'] if proposal else None)
-        context.emit('reporting', {'status': response['status'], 'has_proposal': proposal is not None})
-        snapshots = {scope: {'id': artifact['id'], 'part_id': artifact['part_id'], 'sha256': artifact['sha256'],
-                             'part_sha256': artifact['payload']['part_sha256'], 'fingerprint': artifact['fingerprint']}
-                     for scope, artifact in (('current', current), ('reference', reference)) if artifact is not None}
-        reports = build_agent_reports({**task, 'question': inputs.get('question'), 'snapshots': snapshots,
-            'result': {**response, 'proposal_id': result['proposal_id']}, 'run_id': context.run_id}, context.events())
-        for output in ('markdown', 'json'):
-            artifact = context.save_artifact(f'report_{output}', reports[output], part_id=part['id'])
-            result[f'report_{output}_id'] = artifact['id']
-        return result
+        response = analyze_snapshots(context, task, inputs, current, reference, reviewed_annotation,
+                                     planner, planner_lock)
+        return publish_answer(context, task, inputs, current, reference, response)
 
     return execute

@@ -7,7 +7,7 @@ from src.holes.taxonomy import hole_class
 
 
 SCHEMA_VERSION = 'brep-semantic-graph-v1'
-SOURCES = ('query', 'geometry', 'external')
+SOURCES = ('query', 'geometry', 'external', 'candidate')
 RELATIONS = ('face_overlap', 'intersects', 'opens_into', 'connected_blind_branch',
              'coaxial_fastener_clearance', 'possible_mating_thread')
 
@@ -27,16 +27,33 @@ def _query_observation(instance, recognition):
     # A partial measurement has its own geometry candidate and cannot describe
     # the query mask as a whole, even if some wall faces coincide.
     exact = status == 'same_faces' and geometry.get('iou') == 1.0
+    evidence = dict(geometry.get('evidence', {})) if exact else {}
+    if 'step_classification' in instance:
+        evidence['step_classification'] = deepcopy(instance['step_classification'])
+    if 'step_ownership' in instance:
+        evidence['step_ownership'] = deepcopy(instance['step_ownership'])
+    if 'candidate_revision' in instance:
+        evidence['candidate_revision'] = deepcopy(instance['candidate_revision'])
+    if 'profile_review' in instance:
+        evidence['profile_review'] = deepcopy(instance['profile_review'])
+    if 'plate_evidence' in instance:
+        evidence['plate_review'] = deepcopy(instance['plate_evidence'])
+    kind = (instance['family'] if 'plate_evidence' in instance else
+            'hole' if instance['class_id'] in HOLE_PARENT_IDS else 'feature')
+    conflicts = list(hole.get('conflicts', []))
+    if instance.get('profile_review', {}).get('needs_review'):
+        conflicts.append('profile_needs_review')
     return dict(id=f'query:{instance["instance_id"]}', source='query',
                 recognition=query_evidence.get('mask_source', recognition),
                 query_id=instance.get('query_id'), covered_solid_ids=query_evidence.get('covered_solid_ids', []),
-                kind='hole' if instance['class_id'] in HOLE_PARENT_IDS else 'feature',
+                kind=kind,
                 category_id=instance['class_id'], label=instance['class_cn'], name=instance['class_en'],
                 solid_id=instance.get('solid_id'), face_ids=instance['face_ids'],
                 class_score=instance.get('class_score'), mask_score=instance.get('mask_score'),
-                predicted_subtype=hole.get('subtype'), geometry_status=status, conflicts=hole.get('conflicts', []),
-                parameters=geometry.get('parameters', {}) if exact else {},
-                evidence=geometry.get('evidence', {}) if exact else {},
+                predicted_subtype=hole.get('subtype'), geometry_status=status, conflicts=conflicts,
+                parameters=(instance['plate_evidence']['measures'] if 'plate_evidence' in instance
+                            else geometry.get('parameters', {}) if exact else {}),
+                evidence=evidence,
                 thread=geometry.get('thread') if exact else None,
                 operation=hole.get('machining_suggestion') if exact else None)
 
@@ -152,11 +169,32 @@ def build_semantic_graph(result, geometry_view=None):
     for feature in features:
         feature['face_ids'] = _face_ids(feature['face_ids'], count)
         feature['surface_counts'] = dict(sorted(Counter(str(surfaces[face]) for face in feature['face_ids']).items()))
+    relations = _relations(geometry_items, features, count)
+    if 'feature_candidates' in result:
+        by_id = {node['id']: node for node in features}
+        for item in result['feature_candidates']:
+            candidate = deepcopy(item)
+            candidate['face_ids'] = _face_ids(candidate['face_ids'], count)
+            candidate['surface_counts'] = dict(sorted(Counter(
+                str(surfaces[face]) for face in candidate['face_ids']).items()))
+            if candidate['id'] in by_id:
+                raise ValueError('Duplicate candidate identity')
+            by_id[candidate['id']] = candidate
+            features.append(candidate)
+            for other in candidate['evidence']['final']:
+                target = by_id[f'query:{other["instance_id"]}']
+                shared = sorted(set(target['face_ids']).intersection(candidate['face_ids']))
+                if not shared or candidate['solid_id'] != target['solid_id']:
+                    raise ValueError('Invalid solid or mask overlap')
+                relations.append(dict(id=f'relation:{len(relations)}', type='face_overlap',
+                    source=candidate['id'], target=target['id'], target_face_ids=shared,
+                    verified=False, evidence=dict(iou=other['iou'], intersection_faces=len(shared),
+                    identical_face_set=candidate['face_ids']==target['face_ids'])))
     active_source = 'geometry' if hole_only or (geometry_view or {}).get('suggested') else 'query'
     alignment = (geometry_view or {}).get('alignment') if result['model_variant'] == 'unified' else None
     return deepcopy(dict(schema_version=SCHEMA_VERSION, part_sha256=result['part_sha256'],
                          active_source=active_source, face_count=count, face_records=face_records, solids=solids,
                          solid_partition_known='solids' in result, model_variant=result['model_variant'],
                          taxonomy_id=result.get('taxonomy_id'), checkpoint=result.get('ckpt'),
-                         features=features, relations=_relations(geometry_items, features, count),
+                         features=features, relations=relations,
                          hole_alignment=alignment))

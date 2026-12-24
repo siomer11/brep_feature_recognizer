@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VP-01 · 逐阶段识别复核</title>
+<style>
+:root{--ink:#172e3c;--soft:#516976;--rule:#d6e0e5;--teal:#016d65;--sea:#e1f3ef;--paper:#fff;--bg:#edf2f4;--deep:#142f40}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft Yahei",sans-serif;font-variant-numeric:tabular-nums}
+header{background:var(--deep);color:#fff;display:flex;align-items:center;justify-content:space-between;padding:18px 26px;gap:12px}
+h1,h2,h3,p{margin:0}h1{font-size:20px;font-weight:600;letter-spacing:.03em}h2{font-size:16px}h3{font-size:14px}
+header .code{letter-spacing:.1em;color:#74e0c3;margin-right:18px;font:700 19px/1.4 Consolas,monospace}
+header span{font-size:13px;color:#c2d6e2}
+button,input,select{font:inherit;color:inherit;border:1px solid #c5d3d9;border-radius:6px;padding:6px 11px;background:white;min-width:0}
+button,select,summary{cursor:pointer}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #008b82;outline-offset:1px}
+button:hover,select:hover{border-color:var(--teal);color:var(--teal)}button:disabled{opacity:.42;cursor:default}
+button[aria-pressed=true]{background:var(--teal);border-color:var(--teal);color:white}
+main{max-width:1960px;margin:auto;padding:17px 24px}#steps{display:grid;grid-template-columns:repeat(9,minmax(95px,1fr));gap:7px;overflow-x:auto;padding:2px 0}
+#steps button{position:relative;padding:10px 12px 12px;text-align:left;overflow:hidden;border:1px solid var(--rule);white-space:nowrap;line-height:1.55}
+#steps button:hover{border-color:var(--teal)}#steps button[aria-pressed=true]{background:var(--deep);color:white}
+#steps small{display:block;color:var(--soft);font-size:12px}#steps [aria-pressed=true] small{color:#c3d7de}
+#steps b{display:block;font-size:14px;letter-spacing:.02em;margin:3px 0}
+#steps i{position:absolute;height:4px;left:0;bottom:0;background:#15a088}#steps [aria-pressed=true] i{background:#7aebc8}
+#summary{display:flex;flex-wrap:wrap;background:var(--paper);border:1px solid var(--rule);border-radius:8px;margin:12px 0;align-items:center}
+.stat{padding:9px 18px;flex:1;white-space:nowrap;color:var(--soft);font-size:12px}.stat+.stat{border-left:1px solid var(--rule)}
+.stat strong{font:600 25px/1.15 "Segoe UI",sans-serif;color:var(--ink);margin-right:5px}.stat span{display:block;margin-bottom:4px}.stat.good strong{color:var(--teal)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) clamp(285px,23vw,370px);gap:14px}
+section,aside{background:white;border:1px solid var(--rule);border-radius:8px;min-width:0;overflow:hidden}
+.tools,.bar,#legend,.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.bar{justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--rule)}
+.tools{font-size:13px}.tools button,.tools select{padding:5px 9px}.modes{display:flex;gap:0}.modes button{border-radius:0;margin-left:-1px}
+.modes button:first-child{border-radius:6px 0 0 6px;margin-left:0}.modes button:last-child{border-radius:0 6px 6px 0}
+.views{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px solid var(--rule);background:#f8fbfc}
+.viewport{position:relative;min-width:0}.viewport+.viewport{border-left:1px solid var(--rule)}
+canvas{cursor:grab;display:block;width:100%;height:clamp(296px,25.2vw,530px);touch-action:none}
+canvas:active{cursor:grabbing}.cap{background:#f8fbfc;padding:9px 14px 0;display:flex;justify-content:space-between;font-weight:600;gap:4px}.cap small{color:var(--soft);font-weight:400;font-size:12px}
+#legend{color:var(--soft);padding:10px 14px 4px;gap:9px 17px;font-size:12px}
+.key{display:inline-flex;align-items:center;gap:6px}.key i,.dot{display:inline-block;width:11px;height:11px;border-radius:3px;flex:none}
+.hint{color:#5d737e;font-size:12px;padding:4px 14px 12px}.hint strong{color:var(--teal);font-weight:500}
+.note{border-top:1px solid var(--rule);padding:15px 16px;display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.note strong{display:block;margin-bottom:5px;color:var(--teal);font-weight:600}.note div+div{border-left:1px solid var(--rule);padding-left:18px}
+#detail{border-top:1px solid var(--rule);padding:14px 16px;overflow-wrap:anywhere}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:5px 18px;margin:9px 0}
+.fields b{font-weight:500;color:var(--soft);min-width:84px;display:inline-block}.fields strong{color:var(--teal)}
+#detail p{font-size:13px;color:var(--soft);margin-top:5px}#detail button{padding:3px 9px;margin:4px 4px 2px 0;font-size:12px}
+aside{display:flex;flex-direction:column;align-self:start}aside .bar{border:none}aside .bar span{font-size:12px;color:var(--soft)}
+.filters{display:grid;grid-template-columns:1fr 1.18fr;gap:7px;padding:0 12px 12px}
+.filters input{grid-column:span 2}.filters>*{font-size:13px}
+#list{overflow:auto;max-height:clamp(380px,calc(100vh - 455px),870px);border-top:1px solid var(--rule);scrollbar-width:thin}
+#list button{display:grid;grid-template-columns:30px 1fr auto;gap:8px;border:none;border-bottom:1px solid #e8eef1;border-radius:0;align-items:center;width:100%;text-align:left;padding:9px 12px;font-size:13px}
+#list button:hover,#list button.selected{background:var(--sea);color:var(--teal)}#list button.selected{box-shadow:inset 4px 0 var(--teal)}
+#list .num{font-family:Consolas,monospace;color:#617781;font-size:12px}#list small{color:#647983;font-size:11px;display:block}
+#list .match{white-space:nowrap;display:flex;align-items:center;font-size:12px;gap:5px}
+#list .empty{color:var(--soft);padding:25px 16px;text-align:center}
+details.info{color:var(--soft);font-size:13px;padding:12px 2px 22px;overflow-wrap:anywhere}
+details.info summary{font-weight:600;color:var(--ink)}details.info p{margin:8px 0;max-width:125ch}code{font:12px/1.6 Consolas,monospace}
+#tip{position:fixed;pointer-events:none;background:var(--deep);color:white;z-index:5;padding:6px 10px;border-radius:5px;font-size:12px}
+@media(max-width:1150px){main{padding:14px}.grid{grid-template-columns:minmax(0,1fr) 280px}.stat{padding:8px 10px}.stat strong{font-size:21px}#steps button{padding:8px}#steps small{font-size:11px}}
+@media(max-width:925px){.grid{grid-template-columns:1fr}.stat{flex:1 1 23%}#list{max-height:360px}.views canvas{height:34vw;min-height:220px}header{flex-wrap:wrap;padding:14px}#steps{grid-template-columns:repeat(9,115px)}}
+@media(max-width:610px){main{padding:8px}.stat{flex-basis:32%}.views,.note,.fields{grid-template-columns:1fr}.viewport+.viewport,.note div+div{border-left:none;border-top:1px solid var(--rule);padding-left:0}.note div+div{padding-top:10px}.cap{padding-top:6px}.tools{gap:4px}h1{font-size:18px}#steps button{line-height:1.35}.bar{padding:9px}.hint{font-size:11px}canvas{height:57vw!important}#steps b{font-size:13px}}
+.measure{border-top:1px solid var(--rule);padding:10px 0 3px;color:var(--ink);font-size:13px;line-height:1.75}
+.measure .jump{display:flex;flex-wrap:wrap;gap:4px 7px;align-items:center;margin:5px 0}
+.measure strong{color:var(--teal);font-weight:600}.measure .warn{color:#985421}
+.measure button{padding:3px 8px;font-size:12px}
+.measure table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;margin:6px 0;font-size:12px}
+.measure td,.measure th{padding:5px 7px;text-align:left;border-bottom:1px solid var(--rule);overflow-wrap:anywhere}
+.measure th{background:#eff6f6;font-weight:600}
+@media(max-width:610px){.measure table{table-layout:fixed}.measure td,.measure th{padding:4px}}
+</style></head>
+<body>
+<header><h1><span class="code">VP-01</span>六工位顶板 · 逐阶段复核</h1><span>原始 STEP　1,013 个面　/　146 道操作　/　26 个细类</span></header>
+<main>
+<nav id="steps" aria-label="识别阶段"></nav>
+<div id="summary" aria-live="polite"></div>
+<div class="grid">
+<section>
+<div class="bar">
+<div class="tools">
+<select id="compare" aria-label="比较方式"><option value="sides">正反面联看</option><option value="before">与上一阶段对比</option><option value="truth">与 CAD 标注对比</option></select>
+<div class="modes" id="layers"><button data-mode="family">大类</button><button data-mode="instance">实例</button><button data-mode="error">差异</button></div>
+</div>
+<div class="tools"><button id="flip">翻面</button><button id="fit">适配</button><button id="isolate" aria-pressed="false">隔离选中</button><button id="clear">清除选择</button></div>
+</div>
+<div class="views">
+<div class="viewport"><div class="cap" id="caption0"></div><canvas id="canvas0" aria-label="左侧三维视图"></canvas></div>
+<div class="viewport"><div class="cap" id="caption1"></div><canvas id="canvas1" aria-label="右侧三维视图"></canvas></div>
+</div>
+<div id="legend"></div>
+<div class="hint"><strong>联动视角</strong>　拖动旋转，滚轮缩放，右键平移。单击面定位操作，双击恢复全图。左右方向键切换阶段。</div>
+<div class="note"><div><strong>图上观察</strong><span id="finding"></span></div><div><strong>下一步依据</strong><span id="action"></span></div></div>
+<div id="detail"></div>
+</section>
+<aside>
+<div class="bar"><h2>CAD 操作</h2><span id="shown"></span></div>
+<div class="filters"><input id="search" type="search" placeholder="查操作名、编号或面号，如 面 188" aria-label="搜索操作">
+<select id="position" aria-label="筛选区域"><option value="">全部区域</option></select>
+<select id="errors" aria-label="筛选差异"><option value="">全部状态</option><option value="diff">只看差异</option><option value="split">错拆</option><option value="merge">错并</option><option value="label">大类错误</option><option value="subtype">细类错误</option><option value="miss">完全漏检</option><option value="exact">匹配</option></select></div>
+<div id="list"></div></aside>
+</div>
+<details class="info"><summary>查看指标定义、数据来源与适用范围</summary>
+<p>面集完整要求预测与 CAD 操作的原始面号完全一致。大类按孔及闭合通窗、槽、型腔等分别比较。细类要求名称和面集同时一致，前六阶段的通用词表不计本地细类分。错拆按受影响的 CAD 操作数统计，错并按覆盖多道操作的预测实例数统计。面号和预测编号从 0 开始，CAD 操作从 1 开始。</p>
+<p>点选操作时默认显示交并比最高的预测，橙色表示目标缺面，红色表示多占其他面。右侧可逐条定位。实例颜色区分不同面集，颜色本身不表示工艺类别。网络分数尚未做概率校准。贯通特征的壁高可因背面开腔而短于名义板厚。</p>
+<p id="source"></p><code id="digest"></code></details>
+</main><div id="tip" hidden></div>
+<script>
+/*DATA*/
+/*RASTER*/
+const $=id=>document.getElementById(id);
+const {stages,features,owners,names,colors}=audit;
+const inspection=audit.inspection;
+if(inspection){
+ document.title="VP-01 · 建模记录与识别复核";
+ $("steps").style.gridTemplateColumns="repeat("+stages.length+",minmax(102px,1fr))";
+ for(const [key,title] of [["recess","孔壁短于板厚"],["partial_endpoint","端点不完整"],["gauge","测量线"]]){
+  $("errors").add(new Option(title,key));
+ }
+}
+const large=stages.length-1, cv=[$("canvas0"),$("canvas1")], picks=[null,null];
+const statusNames={miss:"完全漏检",partial:"面集有差",exact:"匹配",subtype:"细类错",label:"大类错"};
+const swatches=["#367897","#628f3c","#d57b32","#864989","#b04168","#208b85","#4e60ae","#bd8f20","#137088","#a74b29","#7258aa","#229758","#b04045","#507a96","#987942","#3b4fa7","#347c54"];
+const palette={...colors,hit:"#057f76",lost:"#f39b24",over:"#cf3c48",faded:"#c5d0d6",ref:"#355b96"};
+const rgb=hex=>[1,3,5].map(i=>parseInt(hex.slice(i,i+2),16));
+const tone=Object.fromEntries(Object.entries(palette).map(([k,v])=>[k,rgb(v)]));
+const hues=swatches.map(rgb);
+const esc=v=>String(v??"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+const pad=i=>String(i).padStart(2,"0");
+let step=large, selectedOp=0, layer="family", isolated=false, chosen=null, faceColors, frame=0;
+let camera={x:.10,y:1.09,z:1,dx:0,dy:0};
+const current=()=>stages[step], mode=()=>$("compare").value;
+function viewData(i){
+ const before=mode()==="before"&&i===0&&step>0,truth=(mode()==="truth"||mode()==="before"&&!step)&&i===0;
+ const stage=stages[step-Number(before)];
+ const y=(mode()==="sides"&&i===1)?-camera.y:camera.y;
+ return {stage,truth,y,title:truth?"CAD 标注":(mode()==="sides"?"阶段 "+pad(step+1):stage.name)};
+}
+function overlap(stage,op){
+ const r=stage.operations[op-1];
+ const id=stage===current()&&chosen!=null&&r.overlap.includes(chosen)?chosen:r.best;
+ return id==null?null:stage.rows[id];
+}
+function paint(view){
+ const {stage,truth}=view;
+ if(selectedOp){
+  const best=overlap(stage,selectedOp);
+  const pred=new Set(best?.face_ids||[]);
+  return owners.map((id,f)=>{
+   if(id===selectedOp)return truth?tone.ref:pred.has(f)?tone.hit:tone.lost;
+   if(!truth&&pred.has(f))return tone.over;
+   return isolated?null:tone.faded;
+  });
+ }
+ return owners.map((id,f)=>{
+  if(layer==="instance"){
+   const i=truth?id-1:stage.assignment[f];
+   return i<0?tone.base:hues[(i*7+Math.floor(i/17)*3)%hues.length];
+  }
+  if(truth)return layer==="family"?tone[features[id].family]:(id?tone.exact:tone.base);
+  return layer==="family"?tone[stage.family[f]]:tone[stage.status[f]];
+ });
+}
+function redraw(){
+ frame=0;
+ for(let i=0;i<2;i++){
+  const canvas=cv[i],rect=canvas.getBoundingClientRect(),ratio=2;
+  const w=Math.max(2,Math.round(rect.width*ratio)),h=Math.max(2,Math.round(rect.height*ratio));
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+  const view=viewData(i),ctx=canvas.getContext("2d",{alpha:false}),pixels=ctx.createImageData(w,h);
+  yaw=camera.x;pitch=view.y;zoom=camera.z;panX=camera.dx;panY=mode()==="sides"&&i===1?-camera.dy:camera.dy;
+  faceColors=paint(view);
+  raster(w,h,pixels.data);
+  picks[i]=ids;ctx.putImageData(pixels,0,0);
+  let subtitle=view.truth?"146 道操作":view.stage.summary.count+" 个实例";
+  if(selectedOp){
+   const faces=features[selectedOp].face_ids,row=overlap(view.stage,selectedOp);
+   const n=row?row.face_ids.filter(f=>owners[f]===selectedOp).length:0;
+   subtitle=view.truth?"#"+selectedOp+" "+features[selectedOp].kind+" · "+faces.length+" 面":
+     row?"#"+row.id+" "+row.name+" · IoU "+(n/(faces.length+row.face_ids.length-n)).toFixed(3):"未覆盖";
+  }
+  $("caption"+i).innerHTML="<span>"+esc(view.title)+" · "+(Math.sin(view.y)>=0?"正面":"背面")+"</span><small>"+esc(subtitle)+"</small>";
+ }
+}
+function draw(){if(!frame)frame=requestAnimationFrame(redraw)}
+function reset(){camera={x:.10,y:1.09,z:1,dx:0,dy:0};draw()}
+function focus(){
+ if(!selectedOp)return reset();
+ const f=features[selectedOp],a=f.face_ids.flatMap(i=>entries[i].pos);
+ let x1=1e9,y1=1e9,x2=-1e9,y2=-1e9;
+ for(let i=0;i<a.length;i+=3){x1=Math.min(x1,a[i]);y1=Math.min(y1,a[i+1]);x2=Math.max(x2,a[i]);y2=Math.max(y2,a[i+1])}
+ const w=cv[0].clientWidth,h=cv[0].clientHeight;
+ const tilt=(f.parameters.side==="背面"?-1:1)*1.13;
+ const baseScale=Math.min(w*.953/355.6,h*.945/(241.3*Math.abs(Math.sin(tilt))+9.525*Math.cos(tilt)));
+ const fit=Math.min(w*.74/Math.max(14,x2-x1),h*.72/Math.max(16,y2-y1+7),baseScale*13);
+ camera={x:0,y:tilt,z:fit/baseScale,dx:-fit*(x1+x2)*.5/w,dy:fit*Math.sin(tilt)*(y1+y2)*.5/h};
+ draw();
+}
+function updateLegend(){
+ let keys=[],text={...names};
+ if(selectedOp){
+   keys=["hit","lost","over","ref"];text={hit:"正确归属",lost:"此预测缺面",over:"此预测多占",ref:"标注面集"};
+   if(mode()==="sides"||mode()==="before"&&step)keys.pop();
+ }else if(layer==="family")keys=["hole","slot","pocket","step","other","empty"];
+ else if(layer==="error"){
+   keys=["exact","label","partial","miss","stock"];
+   if(current().summary.native_labels){keys.splice(1,0,"subtype");text.exact="面集与细类一致"}
+ }else{
+   $("legend").innerHTML=swatches.slice(0,8).map(c=>'<i class="dot" style="background:'+c+'"></i>').join("")+"　不同颜色区分实例，同一颜色可重复。";
+   return;
+ }
+ $("legend").innerHTML=keys.map(k=>'<span class="key"><i style="background:'+palette[k]+'"></i>'+esc(text[k])+'</span>').join("");
+}
+function stats(){
+ const a=current(),s=a.summary;
+ const col=(label,k,unit="",good=false)=>'<div class="stat '+(good?"good":"")+'"><span>'+label+'</span><strong>'+k+'</strong>'+unit+'</div>';
+ $("summary").innerHTML=col("输出实例",s.count)+col("面集完整",s.exact+s.label,"/ 146",s.exact+s.label===146)+
+ col("面集与大类一致",s.exact,"/ 146",s.exact===146)+col("面集与细类一致",s.native_labels?s.fine:"—",s.native_labels?"/ 146":"通用词表",s.fine===146)+
+ col("错拆操作",s.split)+col("错并实例",s.merge)+col("未覆盖面",s.uncovered_faces)+col("板坯误占",s.stock,"面");
+ $("finding").textContent=a.finding;$("action").textContent=a.action;
+ $("steps").innerHTML=stages.map((s,i)=>'<button data-idx="'+i+'" aria-pressed="'+(step===i)+'"><small>阶段 '+pad(i+1)+'</small><b>'+
+   esc(s.name)+'</b><small>大类 '+s.summary.exact+' / 146</small><i style="width:'+(100*s.summary.exact/146)+'%"></i></button>').join("");
+}
+function rows(){
+ const a=current(),filter=$("errors").value,search=$("search").value.trim().toLowerCase(),area=$("position").value;
+ const face=search.match(/^面\s*#?(\d+)$/),index=search.replace(/^#/,"");
+ const items=a.operations.filter(o=>{
+  if(area&&o.zone!==area)return false;
+  if(face&&owners[Number(face[1])]!==o.id)return false;
+  if(!face&&search&&o.id.toString()!==index&&!o.kind.toLowerCase().includes(search))return false;
+  if(!filter)return true;
+  if(filter==="recess")return inspection.shorter_walls.includes(o.id);
+  if(filter==="partial_endpoint")return inspection.incomplete_points.includes(o.id);
+  if(filter==="gauge")return inspection.gauges.some(g=>g.operation===o.id);
+  if(filter==="diff")return o.diff!=="exact";
+  if(filter==="split")return o.overlap.length>1;
+  if(filter==="merge")return o.overlap.some(i=>a.rows[i].overlap.length>1);
+  return filter===o.diff;
+ });
+ $("shown").textContent=items.length+" / 146";
+ $("list").innerHTML=items.map(o=>'<button data-op="'+o.id+'" class="'+(o.id===selectedOp?"selected":"")+'"><span class="num">#'+o.id+'</span><span>'+
+ esc(o.kind)+'<small>'+esc(o.zone)+' · '+esc(features[o.id].parameters.side)+' · '+features[o.id].face_ids.length+' 面</small></span><span class="match"><i class="dot" style="background:'+
+ palette[o.diff]+'"></i>'+statusNames[o.diff]+'</span></button>').join("")||'<p class="empty">没有符合筛选条件的操作。</p>';
+}
+function measured(op){
+ if(!inspection||step!==large)return "";
+ const verdict=inspection.parameter_counts;
+ const jump=(n,label)=>'<button data-op="'+n+'">#'+n+(label?' '+esc(label):'')+'</button>';
+ if(!op){
+   return '<div class="measure"><strong>建模记录与复测</strong>　'+verdict.match+' 项完整匹配，'+verdict.partial+' 项仅保留一端。'+
+     '按共边得到 '+inspection.connectivity.groups+' 个连通组，A 至 F 六组孔、槽和型腔均与记录一致。'+
+     '<div class="jump">孔壁短于板厚　'+inspection.shorter_walls.map(n=>jump(n,features[n].parameters.zone)).join('')+
+     '　端点受截断　'+jump(inspection.incomplete_points[0],"辐射槽")+'</div>'+
+     '<div class="jump">测量线复验　'+inspection.gauges.map(g=>jump(g.operation,g.name+' · '+g.measured_mm+' mm')).join('')+'</div></div>';
+ }
+ const row=inspection.operations.find(r=>r.operation===op),d=row.spans;
+ const gauge=inspection.gauges.find(g=>g.operation===op);
+ let html='<div class="measure"><strong>尺寸复核 · mm</strong>';
+ if(d.cutaway_mm){
+   const terms=row.limits.map(end=>end.offset_mm).join(' − ');
+   html+='　板厚 '+d.nominal_depth_mm+' − '+terms+' = 剩余壁高 '+d.axial_span_mm+
+     '<div class="jump">限制孔壁的端面　'+row.limits.map(end=>end.operations.map(i=>
+       jump(i,features[i].kind+' · '+end.offset_mm+' mm')).join('')).join('')+'</div>';
+ }
+ for(const note of row.notes)html+='<p class="warn">'+esc(note)+'</p>';
+ if(gauge)html+='<p>测量线命中面 '+gauge.boundary_faces[0].face_ids.join('、')+'，实体求交深度 '+gauge.measured_mm+' mm。</p>';
+ const labels={depth_mm:'名义切深',width_mm:'宽度',diameter_mm:'直径',head_depth_mm:'肩部深度',head_mm:'沉头直径',
+  head_width_mm:'沉台宽度',span_mm:'三角长边',length_mm:'总长',pitch_radius_mm:'中心线半径',end_radius_mm:'端部中心线半径',
+  ends_mm:'端点中心 XY',pads_mm:'支撑岛中心 XY',start_z_mm:'起点 Z',pad_diameter_mm:'支撑岛直径',size_mm:'外轮廓尺寸',
+  window_mm:'通窗尺寸',shoulder_mm:'止口尺寸及深度',circumradius_mm:'外接圆半径'};
+ function fmt(v){
+   if(!Array.isArray(v))return String(Math.round(v*1e5)/1e5);
+   return Array.isArray(v[0])?v.map(p=>'('+p.slice(0,2).map(fmt).join(', ')+')').join('　'):v.map(fmt).join(' × ');
+ }
+ html+='<table><thead><tr><th>核对项</th><th>建模记录</th><th>STEP 推算</th><th>结果</th></tr></thead><tbody>';
+ for(const p of row.parameters){
+   const v=p.field==="start_z_mm"?p.observed?.[2]:p.observed;
+   html+='<tr><td>'+esc(labels[p.field]||p.field)+'</td><td>'+esc(fmt(p.expected))+'</td><td>'+
+      (v==null?'—':esc(fmt(v)))+'</td><td>'+(p.status==="match"?'<strong>一致</strong>':'<span class="warn">部分可见</span>')+'</td></tr>';
+ }
+ html+='</tbody></table>';
+ if(row.contacts.length>1)html+='<div class="jump">同组操作　'+row.contacts.filter(n=>n!==op).map(n=>jump(n)).join('')+'</div>';
+ return html+'</div>';
+}
+function detail(){
+ const a=current();
+ if(!selectedOp){
+   const names={slot:"槽",pocket:"型腔",hole:"孔和通窗"};
+   $("detail").innerHTML='<div class="row"><h3>分组匹配</h3></div><p>'+
+     Object.entries(a.summary.groups).map(([k,v])=>names[k]+"　"+v.exact+" / "+v.truth).join("　　　 ")+'　 ·　面集与大类同时一致</p>'+
+     '<button data-op="'+a.focus+'">定位本阶段观察点 #'+a.focus+'</button> '+
+     [19,28,42,51,56,68,70,73,80,85].filter(i=>i!==a.focus).map(k=>'<button data-op="'+k+'">'+esc(features[k].parameters.zone)+' · #'+k+'</button>').join("")+measured(0);
+   return;
+ }
+ const f=features[selectedOp],o=a.operations[selectedOp-1],r=overlap(a,selectedOp),p=f.parameters;
+ const target=new Set(f.face_ids),actual=new Set(r?.face_ids||[]);
+ const lost=f.face_ids.filter(i=>!actual.has(i)),over=[...actual].filter(i=>!target.has(i)),common=target.size-lost.length;
+ const items=[["CAD 操作","#"+selectedOp+"　"+f.kind],["预测实例",r?"#"+r.id+"　"+r.name:"未覆盖"],
+   ["标注面数",target.size+" 面"],["交并比",(common/(target.size+over.length)).toFixed(3)],
+   ["名义深度",p.depth_mm+" mm"],["缺面 / 多占",lost.length+" / "+over.length]];
+ const ev=r?.evidence;
+ if(ev?.measures)items.push(["壁面跨度",ev.measures.axial_span_mm+" mm"]);
+ if(ev?.prior)items.push(["轮廓初判",ev.prior]);
+ if(ev?.patches)items.push(["片段编号",ev.patches.join("、")]);
+ if(ev?.links?.length)items.push(["续接分数",ev.links.map(l=>l.a+" ↔ "+l.b+"　"+l.score.toFixed(3)).join("，")]);
+ let html='<div class="row"><h3>'+esc(o.zone)+' 区 · '+esc(p.side)+' · '+statusNames[o.diff]+'</h3><button id="focus">放大观察</button></div><div class="fields">'+
+ items.map(([l,v])=>'<div><b>'+esc(l)+'</b>'+esc(v)+'</div>').join("")+'</div>';
+ if(o.overlap.length>1)html+='<p>各预测片段　'+o.overlap.map(i=>'<button data-pred="'+i+'" aria-pressed="'+(i===r.id)+'">#'+i+' · '+a.rows[i].face_ids.length+' 面</button>').join("")+'</p>';
+ if(r?.overlap.length>1)html+='<p>还占用操作　'+r.overlap.filter(i=>i!==selectedOp).map(i=>'<button data-op="'+i+'">#'+i+' '+esc(features[i].kind)+'</button>').join("")+'</p>';
+ html+='<p>标注面　'+f.face_ids.join("、")+'</p>';
+ if(lost.length)html+='<p>缺面　'+lost.join("、")+'</p>';
+ if(over.length)html+='<p>多占　'+over.join("、")+'</p>';
+ if(ev?.review_reasons?.length)html+='<p>建议复核　'+esc(ev.review_reasons.join("，"))+'</p>';
+ $("detail").innerHTML=html+measured(selectedOp);
+}
+function refresh(){
+ $("isolate").disabled=$("clear").disabled=!selectedOp;
+ $("isolate").setAttribute("aria-pressed",isolated);
+ document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.mode===layer&&!selectedOp));
+ updateLegend();rows();detail();draw();
+}
+function select(op,auto=false,which=null){
+ selectedOp=op;chosen=which;if(!op)isolated=false;
+ refresh();
+ if(auto)focus();
+ const target=$("list").querySelector(".selected");
+ if(target)$("list").scrollTop=target.offsetTop-$("list").firstElementChild.offsetTop-$("list").clientHeight/2+27;
+}
+function change(next){
+ step=Math.max(0,Math.min(next,large));chosen=null;
+ stats();refresh();
+ const b=$("steps").children[step];if(b.offsetLeft+b.offsetWidth>$("steps").clientWidth||b.offsetLeft<$("steps").scrollLeft)$("steps").scrollLeft=b.offsetLeft-$("steps").clientWidth/2;
+}
+$("steps").onclick=e=>{const b=e.target.closest("[data-idx]");if(b)change(+b.dataset.idx)};
+$("layers").onclick=e=>{const b=e.target.closest("[data-mode]");if(b){layer=b.dataset.mode;select(0)}};
+$("compare").onchange=refresh;
+$("clear").onclick=()=>{select(0);reset()};
+$("isolate").onclick=()=>{isolated=!isolated;refresh()};
+$("fit").onclick=()=>selectedOp?focus():reset();
+$("flip").onclick=()=>{camera.y*=-1;camera.dy*=-1;draw()};
+$("position").onchange=$("errors").onchange=$("search").oninput=rows;
+for(const area of ["A","B","C","D","E","F","中梁","边框"])$("position").add(new Option(area.length===1?"工位 "+area:area,area));
+document.addEventListener("click",e=>{
+ const op=e.target.closest("[data-op]"),p=e.target.closest("[data-pred]");
+ if(op)select(+op.dataset.op,true);
+ if(p)select(selectedOp,false,+p.dataset.pred);
+ if(e.target.id==="focus")focus();
+});
+document.addEventListener("keydown",e=>{
+ if(["INPUT","SELECT"].includes(e.target.tagName))return;
+ if(e.key==="ArrowLeft")change(step-1);
+ if(e.key==="ArrowRight")change(step+1);
+ if(e.key==="Escape"){select(0);reset()}
+});
+cv.forEach((canvas,i)=>{
+ let drag=null;
+ const hit=e=>{
+  const b=canvas.getBoundingClientRect(),x=Math.floor((e.clientX-b.x)*canvas.width/b.width),y=Math.floor((e.clientY-b.y)*canvas.height/b.height);
+  return x>=0&&y>=0&&x<canvas.width&&y<canvas.height?picks[i]?.[y*canvas.width+x]??-1:-1;
+ };
+ canvas.oncontextmenu=e=>e.preventDefault();
+ canvas.onpointerdown=e=>{
+  canvas.setPointerCapture(e.pointerId);$("tip").hidden=true;
+  drag={x:e.clientX,y:e.clientY,button:e.button,cam:{...camera},moved:false};
+ };
+ canvas.onpointermove=e=>{
+  const sign=i===1&&mode()==="sides"?-1:1;
+  if(drag){
+   const dx=e.clientX-drag.x,dy=e.clientY-drag.y;
+   if(!drag.moved&&Math.hypot(dx,dy)<4)return;
+   drag.moved=true;
+   if(drag.button!==0||e.shiftKey){camera.dx=drag.cam.dx+dx/canvas.clientWidth;camera.dy=drag.cam.dy+sign*dy/canvas.clientHeight}
+   else{camera.x=drag.cam.x+dx*.009;camera.y=drag.cam.y+sign*dy*.009}
+   draw();return;
+  }
+  const f=hit(e),op=owners[f],tip=$("tip");tip.hidden=f<0;
+  if(f>=0){tip.textContent="面 "+f+"　"+(op?"#"+op+" "+features[op].kind:"板坯");tip.style.left=Math.min(e.clientX+13,innerWidth-218)+"px";tip.style.top=Math.min(e.clientY+12,innerHeight-44)+"px"}
+ };
+ canvas.onpointerleave=()=>{$("tip").hidden=true};
+ canvas.onpointercancel=()=>{drag=null};
+ canvas.onpointerup=e=>{
+   if(drag&&!drag.moved&&drag.button===0){
+    const face=hit(e),op=owners[face]||0;
+    const view=viewData(i);
+    const pred=!view.truth&&view.stage===current()?view.stage.assignment[face]:null;
+    select(op,false,pred>=0?pred:null);
+   }
+   drag=null;
+ };
+ canvas.ondblclick=()=>{select(0);reset()};
+ canvas.onwheel=e=>{
+   e.preventDefault();
+   const b=canvas.getBoundingClientRect(),x=(e.clientX-b.left)/b.width-.5,
+    y=((e.clientY-b.top)/b.height-.5)*(i===1&&mode()==="sides"?-1:1);
+   const v=Math.max(.4,Math.min(32,camera.z*Math.exp(-e.deltaY*.0015))),q=v/camera.z;
+   camera.dx=x+(camera.dx-x)*q;camera.dy=y+(camera.dy-y)*q;camera.z=v;draw();
+ };
+});
+$("digest").textContent="STEP SHA-256　"+audit.sha256;
+$("source").textContent="VP-01 是开发参考件。CAD 操作来自同目录的 features.json，仅用于复核。板件网络用独立生成的布尔试件训练。同生成器留出 "+audit.holdout.parts+" 件，面集和细类匹配 "+audit.holdout.matched+" / "+audit.holdout.truth+"。另有 "+audit.transforms.filter(t=>!t.missing.length&&!t.new.length).length+" 组 STEP 变换复验一致。上述数字不能代替公开基线或任意工业实件准确率。";
+new ResizeObserver(draw).observe(document.querySelector(".views"));
+change(step);
+if(inspection){
+ const initial=Number(new URLSearchParams(location.hash.slice(1)).get("op"));
+ if(Number.isInteger(initial)&&initial>0&&initial<features.length)select(initial,true);
+}
+</script>
+</body></html>

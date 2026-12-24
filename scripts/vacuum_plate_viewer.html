@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VP-01 · 六工位真空夹具顶板</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#142e40;background:#f0f4f6;font:15px/1.6 "Microsoft Yahei",sans-serif}main{max-width:1520px;margin:auto;padding:2.3vw}
+h1{font-size:clamp(21px,2.4vw,36px);margin:3px 0 0;letter-spacing:.02em}h2{font-size:18px;margin:6px 0}
+a{color:#076b7b;text-decoration:underline;text-underline-offset:3px}
+header,nav,.legend{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+small,b{font-size:13px;color:#426475}small{letter-spacing:.07em}nav{justify-content:flex-start;gap:8px}
+article{display:grid;grid-template-columns:minmax(0,1fr) 302px;gap:16px;margin:20px auto}
+section,aside,footer{background:white;border:1px solid #d5e0e6;border-radius:12px;padding:17px}
+section{padding:10px 14px;min-width:0}canvas{display:block;width:100%;aspect-ratio:1.55;touch-action:none;cursor:grab}canvas:active{cursor:grabbing}
+button,select{background:#edf4f6;color:#12394f;font:inherit;border:1px solid transparent;padding:5px 12px;border-radius:7px;cursor:pointer}
+button:hover,select:hover{border-color:#447587}select{width:100%;margin:5px 0 10px;font-size:14px}
+.legend{justify-content:center;gap:14px;font-size:13px}.dot{display:inline-block;width:11px;height:11px;margin-right:5px;border-radius:3px}
+#info{font-size:14px;color:#294c5b;overflow-wrap:anywhere}#info strong{display:block;color:#076071;font-size:20px;margin-top:12px}
+#info code{max-height:120px;display:block;overflow:auto}footer p{margin:4px 0;font-size:14px;color:#476275}hr{border:none;border-top:1px solid #dae5e9;margin:14px 0}
+@media(max-width:850px){article{grid-template-columns:1fr}section{padding:8px}button{padding:4px 7px}small{letter-spacing:0}}
+</style>
+<main><header><div><small>VP-01　 /　2.5D　 /　355.6 × 241.3 × 9.525 mm</small>
+<h1>六工位真空夹具顶板</h1></div><nav><a href="VP-01.step" download>下载 STEP</a>　<a href="features.csv">特征清单</a>　<a href="features.json">面级标注</a>　<a href="hole_comparison.csv">孔识别对照</a></nav></header>
+<article><section><nav><button id="iso">轴测</button><button id="topView">正面</button><button id="back">背面</button>
+<button id="zoomIn">＋</button><button id="zoomOut">－</button><button id="reset">重置</button></nav>
+<canvas id="view"></canvas><div class="legend" id="legend"></div></section>
+<aside><b id="stats"></b><hr>
+<label>按几何类型筛选<select id="type"><option value="">全部类型</option></select></label>
+<label>按工位筛选<select id="zone"><option value="">全部区域</option></select></label>
+<label>特征编号<select id="instance"></select></label>
+<div id="info"></div><hr><small>点击模型选取特征，拖动旋转，滚轮缩放。按住 Shift 拖动可平移。正面从左到右，上排为 A、B、C，下排为 D、E、F。</small>
+</aside></article><footer><h2>原型与建模依据</h2><p id="note"></p><div id="sources"></div></footer></main>
+<script>
+'use strict';
+const data=__DATA__,mesh=__MESH__;
+const colors={'密封':[0,141,137],'分流':[48,101,167],'贯穿':[139,91,157],'孔系':[219,129,42],'背腔':[42,143,171],'型腔':[199,86,74],'边缘':[85,116,68]};
+const fs=data.features;
+const entries=mesh.map(([pos,indices,owner],i)=>({pos,indices,owner,i,xyz:new Float64Array(pos.length)}));
+const base=[178,198,212],fade=[191,204,211],selected=[246,75,29];
+let yaw=.32,pitch=.865,zoom=1,panX=0,panY=0,pick=0,kind='',zone='',ids;
+const passes=f=>(!kind||kind===f.kind)&&(!zone||zone===f.parameters?.zone);
+function raster(w,h,pix){
+ const u=Math.cos(yaw),v=Math.sin(yaw),s=Math.sin(pitch),c=Math.cos(pitch);
+ const scale=zoom*Math.min(w*.953/(355.6*Math.abs(u)+241.3*Math.abs(v)),h*.945/((355.6*Math.abs(v)+241.3*Math.abs(u))*Math.abs(s)+9.525*Math.abs(c)));
+ const depth=new Float32Array(w*h).fill(-1e9);ids=new Int32Array(w*h).fill(-1);
+ const nx0=w*(.5+panX),ny0=h*(.5+panY);
+ for(let i=0;i<w*h;i++){pix[4*i]=248;pix[4*i+1]=251;pix[4*i+2]=252;pix[4*i+3]=255}
+ for(const {pos,indices,owner,i,xyz:q} of entries){
+  const f=fs[owner],col=!owner?base:pick===owner?selected:((pick||!passes(f))?fade:colors[f.parameters.group]);
+  for(let n=0;n<pos.length;n+=3){
+   const x=pos[n],y=pos[n+1],z=pos[n+2]-4.7625,t=-x*v+y*u;
+   q[n]=nx0+scale*(x*u+y*v);q[n+1]=ny0-scale*(s*t+c*z);q[n+2]=scale*(-c*t+s*z);
+  }
+  for(let n=0;n<indices.length;n+=3){
+   const a=3*indices[n],b=3*indices[n+1],d=3*indices[n+2];
+   const x=q[a],y=q[a+1],z=q[a+2],dx=q[b]-x,dy=q[b+1]-y,dz=q[b+2]-z,ex=q[d]-x,ey=q[d+1]-y,ez=q[d+2]-z;
+   const det=dx*ey-dy*ex;
+   if(det>=-1e-8)continue;
+   const lo=Math.max(0,Math.ceil(Math.min(x,x+dx,x+ex))),hi=Math.min(w-1,Math.floor(Math.max(x,x+dx,x+ex)));
+   const bot=Math.max(0,Math.ceil(Math.min(y,y+dy,y+ey))),end=Math.min(h-1,Math.floor(Math.max(y,y+dy,y+ey)));
+   const nx=dz*ey-dy*ez,ny=dx*ez-dz*ex;
+   const light=.48+.60*Math.max(0,(-.27*nx-.43*ny-.86*det)/Math.sqrt(nx*nx+ny*ny+det*det));
+   const rr=col[0]*light,gg=col[1]*light,bb=col[2]*light;
+   for(let j=bot;j<=end;j++){
+    const py=j-y;
+    for(let k=lo;k<=hi;k++){
+     const px=k-x,al=(px*ey-py*ex)/det,be=(py*dx-px*dy)/det;
+     if(al< -1e-6||be< -1e-6||al+be>1.000001)continue;
+     const zz=z+al*dz+be*ez,index=j*w+k;
+     if(zz<=depth[index])continue;
+     depth[index]=zz;ids[index]=i;
+     const m=index*4;pix[m]=rr;pix[m+1]=gg;pix[m+2]=bb;
+    }
+   }
+  }
+ }
+ // Accentuate cut edges and silhouettes without drawing the tessellation.
+ for(let i=w+1;i<w*h-w-1;i++){
+  if(ids[i]<0)continue;
+  const g=Math.max(depth[i-1],depth[i-w])-depth[i];
+  if(g>1.4||ids[i-1]<0||ids[i-w]<0){
+   const m=4*i;pix[m]*=.7;pix[m+1]*=.72;pix[m+2]*=.74;
+  }
+ }
+}
+// BROWSER
+const $=id=>document.getElementById(id),cv=$('view'),cx=cv.getContext('2d');
+const type=$('type'),region=$('zone'),instance=$('instance');
+let queued=false,drag=null;
+function draw(){
+ if(queued)return;
+ queued=true;requestAnimationFrame(()=>{
+  queued=false;
+  const w=Math.min(drag?820:2100,Math.round(cv.clientWidth*(drag?1:2))),h=Math.round(w/1.55);
+  cv.width=w;cv.height=h;const img=cx.createImageData(w,h);raster(w,h,img.data);cx.putImageData(img,0,0);
+ });
+}
+function preset(y,p){yaw=y;pitch=p;zoom=1;panX=panY=0;draw()}
+$('iso').onclick=()=>preset(.32,.865);$('topView').onclick=()=>preset(0,Math.PI/2);$('back').onclick=()=>preset(0,-Math.PI/2);
+$('stats').textContent=data.feature_count+' 个特征 · '+Object.keys(data.counts_by_kind).length+' 类 · '+data.face_count+' 面';
+$('legend').innerHTML=Object.entries(colors).map(([k,r])=>'<span><i class="dot" style="background:rgb('+r+')"></i>'+k+'</span>').join('');
+$('note').textContent=data.fidelity+' 颜色按 CAD 操作分组，26 种几何类型采用本件的建模名称。';
+$('sources').innerHTML=data.source_links.map(s=>'<p><a target="_blank" rel="noopener" href="'+s.url+'">'+s.title+'</a>　'+s.evidence+'</p>').join('');
+for(const [k,n] of Object.entries(data.counts_by_kind))type.add(new Option(k+' · '+n,k));
+for(const z of new Set(fs.slice(1).map(f=>f.parameters.zone)))region.add(new Option(z,z));
+function update(face=-1){
+ const f=fs[pick],p=f.parameters;
+ instance.value=String(pick);
+ $('info').innerHTML=pick?'<strong>#'+pick+'　'+f.kind+'</strong>'+p.zone+' · '+p.side+' · '+p.group+'<br>参考 XY　'+p.xy_mm.map(a=>+a.toFixed(3)).join(', ')+' mm<br>名义切深　'+p.depth_mm+' mm<br>'+(p.diameter_mm?'直径　'+p.diameter_mm+' mm<br>':'')+(p.width_mm?'宽度　'+p.width_mm+' mm<br>':'')+(p.head_depth_mm?'沉台深度　'+p.head_depth_mm+' mm<br>':'')+(face>=0?'当前面　'+face+'<br>':'')+'所属面 ID（从 0 开始）<code>'+f.face_ids.join(' · ')+'</code>':'<strong>'+fs.slice(1).filter(passes).length+' 个匹配特征</strong>选择编号或点击彩色表面，可查看对应建模操作。';
+ if(pick){
+  const matches=data.predictions.filter(p=>p.cad_operations.includes(pick));
+  const result=matches.map(p=>'#'+p.id+' '+p.prediction+' · '+(p.exact_face_set?'面集一致':'部分重叠')).join('<br>');
+  $('info').innerHTML+='<hr><b>孔模式预测</b><br>'+(result||'无重叠候选')
+ }
+ draw();
+}
+function filter(){
+ kind=type.value;zone=region.value;pick=0;instance.replaceChildren(new Option('显示全部匹配项','0'));
+ for(const f of fs.slice(1).filter(passes))instance.add(new Option('#'+f.feature_id+'　'+f.parameters.zone+' · '+f.kind,String(f.feature_id)));
+ if(kind==='留岛背腔')preset(0,-Math.PI/2);else if(kind&&pitch<0)preset(0,Math.PI/2);
+ update()
+}
+type.onchange=region.onchange=filter;
+instance.onchange=()=>{pick=+instance.value;if(pick){const reverse=fs[pick].parameters.side==='背面';preset(.14,reverse?-1.24:1.24)}update()};
+$('reset').onclick=()=>{type.value=region.value='';filter();preset(.32,.865)};
+function scale(f){zoom=Math.max(.5,Math.min(7,zoom*f));draw()}
+$('zoomIn').onclick=()=>scale(1.25);$('zoomOut').onclick=()=>scale(.8);
+cv.onwheel=e=>{e.preventDefault();scale(e.deltaY<0?1.12:1/1.12)};
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);drag={x:e.clientX,y:e.clientY,yaw,pitch,panX,panY}};
+cv.onpointermove=e=>{if(!drag)return;const dx=e.clientX-drag.x,dy=e.clientY-drag.y;if(e.shiftKey){panX=drag.panX+dx/cv.clientWidth;panY=drag.panY+dy/cv.clientHeight}else{yaw=drag.yaw+dx*.008;pitch=Math.max(-Math.PI/2,Math.min(Math.PI/2,drag.pitch+dy*.008))}draw()};
+cv.onpointerup=e=>{
+ if(drag&&Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<4){
+  const x=Math.floor(e.offsetX*cv.width/cv.clientWidth),y=Math.floor(e.offsetY*cv.height/cv.clientHeight),i=ids[y*cv.width+x];
+  const id=entries[i]?.owner||0;
+  if(id&&!passes(fs[id])){type.value=region.value='';filter()}
+  pick=id;update(i)
+ }
+ drag=null;draw()
+};
+cv.onpointercancel=()=>{drag=null;draw()};
+window.addEventListener('resize',draw);filter();
+</script></html>
+

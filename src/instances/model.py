@@ -11,6 +11,11 @@ from typing import Any
 import torch
 from torch import nn
 
+from .decoding import query_ownership
+from .step_contour import CONTOUR_VERSION, STEP_CLASSES, StepContourHead, contour_features
+from .step_ownership import VERSION as OWNERSHIP_VERSION, OwnershipHead, refine_ownership
+from .step_completion import VERSION as COMPLETION_VERSION, CompletionHead, complete_steps
+
 
 STOCK_ID = 24
 UNKNOWN_HOLE_SUBTYPE_ID = 12
@@ -125,6 +130,11 @@ class InstanceRecognizer(TransferRecognizer):
         hole_subtypes: bool = True,
         geometry_face_dim: int = 32,
         geometry_edge_dim: int = 12,
+        step_contour: dict | None = None,
+        step_ownership: dict | None = None,
+        step_completion: dict | None = None,
+        candidate_refiner: dict | None = None,
+        profile_refiner: dict | None = None,
     ):
         if variant not in {"semantic", "boundary", "query", "unified"}:
             raise ValueError("Unsupported recognition variant")
@@ -169,6 +179,79 @@ class InstanceRecognizer(TransferRecognizer):
                 self.geometry_fusion = GeometryFusion(dim, geometry_face_dim, geometry_edge_dim)
             if self.hole_subtypes:
                 self.hole_subtype_head = nn.Linear(dim, UNKNOWN_HOLE_SUBTYPE_ID + 1)
+        if step_contour is not None:
+            if variant != "unified" or step_contour.get("version") != CONTOUR_VERSION:
+                raise ValueError("Unsupported step contour configuration")
+            self.config["step_contour"] = dict(step_contour)
+            self.step_contour_head = StepContourHead()
+            if step_contour.get("ensemble"):
+                self.step_boundary_head = StepContourHead()
+        if step_ownership is not None:
+            if not step_contour or step_ownership.get("version") != OWNERSHIP_VERSION:
+                raise ValueError("Step ownership requires the matching unified contour head")
+            self.config["step_ownership"] = dict(step_ownership)
+            self.ownership_head = OwnershipHead()
+        if step_completion is not None:
+            if not step_ownership or step_completion.get("version") != COMPLETION_VERSION:
+                raise ValueError("Step completion requires the matching ownership model")
+            self.config["step_completion"] = dict(step_completion)
+            self.completion_head = CompletionHead()
+        if candidate_refiner is not None:
+            from .feature_candidates import VERSION, CandidateHead
+            if not step_completion or candidate_refiner.get("version") != VERSION:
+                raise ValueError("Candidate refinement requires a matching solid-local step model")
+            self.config["candidate_refiner"] = dict(candidate_refiner)
+            self.candidate_heads = nn.ModuleList(
+                CandidateHead(candidate_refiner["dim"]) for _ in candidate_refiner["seeds"])
+            from .candidate_contour import OutlineHead
+            self.outline_heads = nn.ModuleList(
+                OutlineHead(candidate_refiner["outline_dim"],candidate_refiner.get("envelope",False))
+                for _ in candidate_refiner.get("outline_sha256", []))
+        if profile_refiner is not None:
+            from .profile_review import ProfileHead, VERSION as PROFILE_VERSION
+            from .profile_links import LINK_VERSION
+            from .profile_network import ProfileLinks
+            contour, links = profile_refiner["contour"], profile_refiner["links"]
+            if (not candidate_refiner or not candidate_refiner.get("outline_sha256")
+                    or contour["version"] != PROFILE_VERSION or links["version"] != LINK_VERSION
+                    or not contour["seeds"] or not links["seeds"]):
+                raise ValueError("Profile review requires compatible candidate and membership networks")
+            self.config["profile_refiner"] = dict(profile_refiner)
+            self.profile_heads = nn.ModuleList(ProfileHead(**contour["spec"]) for _ in contour["seeds"])
+            self.link_heads = nn.ModuleList(ProfileLinks(**links["spec"]) for _ in links["seeds"])
+
+    def _step_predictions(self, out, geo, graph, prep=None):
+        config = self.config["step_contour"]
+        probs, weights, classes, masks = query_ownership(out, config["score_threshold"], config["mask_threshold"])
+        if "step_ownership" in self.config and prep is not None and "step_planes" in prep:
+            classes, masks = refine_ownership(
+                self.ownership_head, {**config, **self.config["step_ownership"]}, prep, graph, out,
+                probs, weights, classes, masks)
+            if "step_completion" in self.config:
+                classes, masks = complete_steps(
+                    self.completion_head, self.ownership_head, {**config, **self.config["step_completion"]},
+                    prep, graph, out, probs, classes, masks)
+        planar = geo[:, 0] > .5
+        # A single surviving plane has no internal step angle. Keep the
+        # original Query in this case for the two-head candidate.
+        ensemble = config.get("ensemble", False)
+        supported = ((masks & planar).sum(1) >= (2 if ensemble else 1)) & (~masks & planar).any(1)
+        active = supported & ((classes == STEP_CLASSES[0]) | (classes == STEP_CLASSES[1]))
+        out["step_contour_masks"] = masks & active[:, None]
+        logits = geo.new_zeros((len(classes), 2))
+        if ensemble:
+            out["step_branch_probs"] = torch.zeros_like(logits)
+        if active.any():
+            x = contour_features(geo, graph, masks[active])
+            scores = self.step_contour_head(x).to(logits.dtype)
+            if ensemble:
+                # Equal probability mixture. Preserve each branch for review.
+                other = self.step_boundary_head(x).to(logits.dtype)
+                log_probs = torch.stack((scores, other), dim=1).log_softmax(-1)
+                out["step_branch_probs"][active] = log_probs[:, :, 0].exp()
+                scores = torch.logsumexp(log_probs, dim=1)
+            logits[active] = scores
+        out["step_contour_logits"] = logits
 
     def forward(self, prep_inputs, aag_inputs, dfs_perm=None, dfs_inv_perm=None, diagnostics=False,
                 *, geometry_evidence=None):
@@ -197,6 +280,16 @@ class InstanceRecognizer(TransferRecognizer):
             out["mask_logits"] = self.mask_embedding(queries) @ self.mask_memory(memory).T
             if self.hole_subtypes:
                 out["hole_subtype_logits"] = self.hole_subtype_head(queries)
+            if "step_contour" in self.config:
+                self._step_predictions(out, prep_inputs["geo"], aag_inputs, prep_inputs)
+            if "candidate_refiner" in self.config and "step_planes" in prep_inputs:
+                from .decoding import decode_predictions
+                from .feature_candidates import score_masks
+                cfg = self.config["candidate_refiner"]
+                initial = decode_predictions(out, "unified", **cfg["thresholds"])
+                out["candidate_rows"] = score_masks(self.candidate_heads, prep_inputs, aag_inputs, out, initial,
+                                                    self.outline_heads)
+                out["candidate_config"] = cfg
         if diagnostics:
             out.update({key: value for key, value in features.items() if key != "semantic_logits"})
         return out

@@ -20,13 +20,17 @@ if str(ROOT) not in sys.path:
 
 from scripts.generate_industrial_single_testset import SURFACES, face_components, solid_metrics, write_json
 
-VERSION = 'industrial-thinwall-prototypes-10-v1'
-MODULES = {'aero': (1, 3), 'rotating': (4, 6), 'precision': (7, 8), 'optics': (9, 10)}
+BATCHES = {
+    1: ('industrial-thinwall-prototypes-10-v1',
+        {'aero': (1, 3), 'rotating': (4, 6), 'precision': (7, 8), 'optics': (9, 10)}),
+    2: ('industrial-thinwall-prototypes-batch02-v1',
+        {'aero_batch2': (11, 13), 'rotating_batch2': (14, 16), 'precision_batch2': (17, 18), 'equipment_batch2': (19, 20)}),
+}
 
 
-def load_catalog(ids):
+def load_catalog(ids, batch=1):
     cases = {}
-    for module, (first, last) in MODULES.items():
+    for module, (first, last) in BATCHES[batch][1].items():
         covered = {f'TW-{i:02d}' for i in range(first, last+1)}
         if ids and covered.isdisjoint(ids):
             continue
@@ -100,7 +104,7 @@ def measure_witness(parsed, witness):
     return dict(**witness, measured_mm=round(actual, 6), boundary_faces=boundaries)
 
 
-def render_section(parsed, owners, features, size, axis, offset, path):
+def render_section(parsed, owners, features, size, axis, offset, path, direction=None):
     from src.dataset.industrial_single_geometry import Part, box
     from src.dataset.industrial_single_preview import render, tessellate
 
@@ -112,7 +116,7 @@ def render_section(parsed, owners, features, size, axis, offset, path):
     section.cut(box(*bounds, *([6*size]*3)), '预览剖切面')
     faces, labels = zip(*section.faces)
     detail = SimpleNamespace(shape=section.shape, faces=faces)
-    view = {'x': (2.1,-.8,1.05), 'y': (.9,2.1,1.05), 'z': (1.05,-1.2,2.4)}[axis]
+    view = direction or {'x': (2.1,-.8,1.05), 'y': (.9,2.1,1.05), 'z': (1.05,-1.2,2.4)}[axis]
     render(tessellate(detail, labels, size), section.features, path, view)
 
 
@@ -158,7 +162,7 @@ def generate_case(root, case):
     if 'section' in case:
         paths['section_preview'] = f'previews/{stem}_section.png'
         render_section(parsed, owners, features, max(size), case.get('section_axis','z'),
-                       case['section'], root/paths['section_preview'])
+                       case['section'], root/paths['section_preview'], case.get('section_view'))
     row = {key:case[key] for key in ('id','name','material','fidelity','inspection','sources')}
     row.update(paths, sha256=hashlib.sha256(step.read_bytes()).hexdigest(), units='mm', split='test',
                solid_count=1, face_count=parsed.num_faces, edge_count=len(parsed.edges),
@@ -167,6 +171,8 @@ def generate_case(root, case):
                measurements=measurements, feature_kinds=list(dict.fromkeys(f['kind'] for f in features)),
                validation=dict(valid_source_solid=True, valid_imported_solid=True, face_roundtrip_bijection=True,
                                volume_roundtrip_relative_error=volume_error))
+    if 'validate_extra' in case:
+        row['validation'].update(case['validate_extra'](parsed))
     write_json(root/paths['reference'],dict(**row, label_source='cad_boolean_history',
                face_index_basis='STEPParser(heal_topology=False), zero-based', features=features,
                face_to_operation=owners))
@@ -174,10 +180,10 @@ def generate_case(root, case):
     return row
 
 
-def write_index(root, rows):
+def write_index(root, rows, batch=1):
     from src.dataset.thinwall_reporting import write_gallery, write_readme
 
-    write_json(root/'manifest.json', dict(dataset=VERSION, provenance='geometry reconstructed from public industrial prototypes',
+    write_json(root/'manifest.json', dict(dataset=BATCHES[batch][0], provenance='geometry reconstructed from public industrial prototypes',
                part_count=len(rows), parts=rows))
     fields = ['id','name','step','reference','face_count','measured_minimum_of_sampled_walls_mm','material','fidelity','inspection','sources']
     with (root/'manifest.csv').open('w', encoding='utf-8-sig', newline='') as stream:
@@ -188,7 +194,7 @@ def write_index(root, rows):
             value['sources'] = '\n'.join(source['url'] for source in row['sources'])
             writer.writerow(value)
     write_gallery(root, rows)
-    write_readme(root, rows)
+    write_readme(root, rows, batch)
 
 
 def smoke_recognition(root, rows):
@@ -212,23 +218,47 @@ def smoke_recognition(root, rows):
             raise ValueError(f'Web mesh face order mismatch: {row["id"]}')
         missing = [face['face_id'] for face in mesh if not face['triangles']]
         results.append(dict(id=row['id'], sha256=row['sha256'], recognized_faces=len(result['per_face']),
-                            faces_without_triangles=missing, predicted_hole_instances=len(result['instances'])))
+                            faces_without_triangles=missing, predicted_hole_instances=len(result['instances']),
+                            web_processing_ms=round(result['server_processing_ms'], 2)))
         print(f'{row["id"]} application OK · missing mesh faces {len(missing)}', flush=True)
     write_json(root/'recognition_smoke.json',dict(mode='hole', uploaded=len(results), results=results))
 
 
+def write_zip(root, target, version, part_count):
+    target = target.resolve()
+    if target.is_relative_to(root):
+        raise ValueError('Place the ZIP outside the dataset directory')
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with ZipFile(target,'x',compression=ZIP_DEFLATED,compresslevel=6) as archive:
+        for path in sorted(root.rglob('*')):
+            if path.is_file():
+                archive.write(path, version+'/'+path.relative_to(root).as_posix())
+    with ZipFile(target) as archive:
+        if archive.testzip() is not None or sum(name.endswith('.step') for name in archive.namelist()) != part_count:
+            raise ValueError('ZIP checksum or STEP count is invalid')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, default=ROOT/'data'/VERSION)
+    parser.add_argument('--batch', type=int, choices=sorted(BATCHES), default=1)
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--workers', type=int, default=3)
     parser.add_argument('--only', nargs='+', metavar='TW-ID')
     parser.add_argument('--recognition-smoke', action='store_true')
     parser.add_argument('--zip', type=Path)
     args = parser.parse_args()
-    root = args.output.resolve()
+    version, modules = BATCHES[args.batch]
+    root = (args.output or ROOT/'data'/version).resolve()
+    if args.workers < 1:
+        parser.error('--workers must be positive')
+    if args.zip and (args.zip.resolve().is_relative_to(root) or args.zip.exists()):
+        parser.error('Choose an unused ZIP path outside the dataset directory')
     if root.exists() and any(root.iterdir()):
         parser.error('Choose an empty output directory')
-    cases = load_catalog(args.only)
+    valid_ids = {f'TW-{i:02d}' for first,last in modules.values() for i in range(first,last+1)}
+    if args.only and set(args.only)-valid_ids:
+        parser.error(f'IDs for batch {args.batch} are {min(valid_ids)} through {max(valid_ids)}')
+    cases = load_catalog(args.only, args.batch)
     for folder in ('steps','references','previews'):
         (root/folder).mkdir(parents=True,exist_ok=True)
     if args.workers == 1:
@@ -244,21 +274,11 @@ def main():
                     raise ValueError(f'{key}: {error}') from error
     if len({r['sha256'] for r in rows}) != len(rows):
         raise ValueError('Duplicate STEP files in the roster')
-    write_index(root,rows)
+    write_index(root,rows,args.batch)
     if args.recognition_smoke:
         smoke_recognition(root,rows)
     if args.zip:
-        target = args.zip.resolve()
-        if target.is_relative_to(root):
-            parser.error('Place the ZIP outside the dataset directory')
-        target.parent.mkdir(parents=True,exist_ok=True)
-        with ZipFile(target,'x',compression=ZIP_DEFLATED,compresslevel=6) as archive:
-            for path in sorted(root.rglob('*')):
-                if path.is_file():
-                    archive.write(path, VERSION+'/'+path.relative_to(root).as_posix())
-        with ZipFile(target) as archive:
-            if archive.testzip() is not None or sum(name.endswith('.step') for name in archive.namelist()) != len(rows):
-                raise ValueError('ZIP checksum or STEP count is invalid')
+        write_zip(root,args.zip,version,len(rows))
 
 
 if __name__ == '__main__':

@@ -71,7 +71,8 @@ def manifest_digest(path: str | Path) -> str:
 
 
 def load_manifest_samples(path: str | Path, split: str, cache_dir: str | Path | None = None,
-                          *, geometry=False, assembly_scope="whole", solid_geo_normalization=False) -> list[dict]:
+                          *, geometry=False, assembly_scope="whole", solid_geo_normalization=False,
+                          step_geometry=False) -> list[dict]:
     """Load exactly one split, verifying saved hashes and face mapping on load."""
     if split not in {"train", "val", "test"}:
         raise ValueError("split must be train, val or test")
@@ -98,6 +99,9 @@ def load_manifest_samples(path: str | Path, split: str, cache_dir: str | Path | 
         if geometry:
             from .unified_data import add_geometry_evidence
             add_geometry_evidence(sample, cache_dir)
+        if step_geometry:
+            from .step_geometry import add_step_geometry
+            add_step_geometry(sample, cache_dir)
         sample["manifest_part_id"] = record["part_id"]
         sample["manifest_split"] = split
         sample["family_id"] = record.get("family_id")
@@ -143,9 +147,14 @@ def forward_sample(model, sample, device):
 
 
 def _cpu_predictions(output):
-    return {key: value.detach().cpu() for key, value in output.items()
+    tensors = {key: value.detach().cpu() for key, value in output.items()
             if key in {"semantic_logits", "physical_pairs", "boundary_logits", "query_class_logits", "mask_logits",
-                       "hole_subtype_logits"}}
+                       "hole_subtype_logits", "step_contour_masks", "step_contour_logits", "step_branch_probs"}
+            or key.startswith("ownership_")}
+    for key in ("candidate_rows", "candidate_config"):
+        if key in output:
+            tensors[key] = output[key]
+    return tensors
 
 
 @torch.no_grad()
@@ -578,6 +587,8 @@ def evaluate_test_from_manifest(args):
         if checkpoint.get("hole_evidence_version") != HOLE_EVIDENCE_VERSION:
             raise ValueError("Checkpoint hole evidence schema does not match the extractor")
     load_options = {"geometry": True} if geometry else {}
+    if "step_ownership" in checkpoint["model_config"]:
+        load_options["step_geometry"] = True
     if assembly_scope == "solid":
         load_options["assembly_scope"] = assembly_scope
     if checkpoint["model_config"].get("backbone_kwargs", {}).get("solid_geo_normalization", False):

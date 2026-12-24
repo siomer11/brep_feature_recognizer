@@ -279,6 +279,8 @@ class InferenceEngine:
         self.training_assembly_scope = "whole" if training_scope is None else training_scope
         self.assembly_scope = _assembly_scope(
             self.training_assembly_scope if assembly_scope is None else assembly_scope, self.model_variant)
+        if "profile_refiner" in self.config and self.assembly_scope != "solid":
+            raise ValueError("Profile review needs solid-local geometry and query IDs")
         self.direct_local_graph = direct_local_graph
         self.fast_face_preprocessing = fast_face_preprocessing
         if (direct_local_graph or fast_face_preprocessing) and self.assembly_scope != 'solid':
@@ -329,6 +331,12 @@ class InferenceEngine:
         sha = hashlib.sha256(step_path.read_bytes()).hexdigest()
         parsed = STEPParser(heal_topology=False).parse(step_path)
         after_parse = time.perf_counter()
+        if "profile_refiner" in self.config and self.assembly_scope == "solid":
+            from src.instances.plate_engine import prepare_overflow
+            routed = prepare_overflow(parsed, sha, diagnostics, start, after_parse,
+                                      self.model.num_queries, self.config["profile_refiner"]["plate_sha256"])
+            if routed is not None:
+                return routed
         prep = extract_part_preprocessing_inputs(parsed, diagnostics=diagnostics, fast_fov=fast_face_preprocessing)
         after_features = time.perf_counter()
         partition = None
@@ -386,6 +394,23 @@ class InferenceEngine:
             timings['hole_evidence_ms'] = (time.perf_counter()-after_graph)*1000
         return replace(candidate, geometry_evidence=evidence, timings=timings)
 
+    def _profile_scope(self, instances, outputs, ids, parsed, observed=None):
+        if "profile_refiner" not in self.config or "candidate_review" not in outputs:
+            return instances
+        from src.instances.profile_geometry import observed_geometry, local_geometry
+        from src.instances.profile_refiner import refine
+        cfg = self.config["profile_refiner"]
+        if len(ids) > cfg["max_review_faces"]:
+            outputs["profile_status"] = "candidate_fallback_large_solid"
+            return instances
+        f,e = observed if observed is not None else observed_geometry(parsed)
+        faces,edges = local_geometry(f[ids], e)
+        reviewed,audit = refine(instances, outputs["candidate_rows"], faces, edges,
+                                self.model, self.model.num_queries)
+        outputs["profile_audit"] = audit
+        outputs["profile_status"] = "reviewed"
+        return reviewed
+
     def _predict_solids(self, p, g, groups, diagnostics, prepared):
         from src.encoding.local_graph import induce_graph
         from src.instances.decoding import decode_predictions
@@ -399,6 +424,10 @@ class InferenceEngine:
         face_keys = ('semantic_logits',)
         if diagnostics:
             face_keys += ('face_tokens', 'gat_tokens', 'face_context')
+        observed = None
+        if "profile_refiner" in self.config:
+            from src.instances.profile_geometry import observed_geometry
+            observed = observed_geometry(prepared.prep.parsed)
         for solid_id, ids in groups.items():
             if not ids:
                 continue
@@ -424,12 +453,24 @@ class InferenceEngine:
                     outputs[key] = values.new_zeros((face_count, *values.shape[1:]))
                 outputs[key][index] = values
             dfs_order.extend(index[perm].tolist())
-            for instance in decode_predictions(local, 'unified', **self.thresholds):
+            decoded = decode_predictions(local, 'unified', **self.thresholds)
+            decoded = self._profile_scope(decoded, local, ids, prepared.prep.parsed, observed)
+            if "profile_status" in local:
+                outputs.setdefault("profile_scopes", []).append(dict(solid_id=solid_id,
+                        status=local["profile_status"], face_count=len(ids)))
+            for instance in decoded:
+                if "candidate_revision" in instance:
+                    from src.instances.candidate_review import globalize
+                    globalize(instance, ids, query_offset)
                 instance['face_ids'] = [ids[i] for i in instance['face_ids']]
                 instance['local_query_id'] = instance['query_id']
                 instance['query_id'] += query_offset
                 instance['solid_id'] = solid_id
                 instances.append(instance)
+            if "candidate_review" in local:
+                from src.instances.candidate_review import observation_rows
+                outputs.setdefault("feature_candidates", []).extend(
+                    observation_rows(prepared.prep.parsed, local, solid_id, ids, query_offset))
             query_offset += len(local['query_class_logits'])
             if 'hole_subtype_logits' in local:
                 subtypes.append(local['hole_subtype_logits'])
@@ -438,6 +479,10 @@ class InferenceEngine:
         return outputs, instances, np.asarray(dfs_order, dtype=np.int64)
 
     def measure_assembly_rules(self, prepared):
+        if "profile_refiner" in self.config:
+            from src.instances.plate_engine import PreparedPlate
+            if isinstance(prepared, PreparedPlate):
+                return None
         if self.model_variant != 'unified' or prepared.partition is None:
             raise ValueError('Assembly rule measurements require unified preparation')
         from src.holes.assembly import recognize_hole_assembly
@@ -455,6 +500,12 @@ class InferenceEngine:
         unified = self.model_variant == 'unified'
         scope = _assembly_scope(self.assembly_scope if assembly_scope is None else assembly_scope, self.model_variant)
         reused = prepared is not None
+        if "profile_refiner" in self.config:
+            from src.instances.plate_engine import PreparedPlate
+            if scope != "solid":
+                raise ValueError("Profile review requires solid assembly scope")
+            if isinstance(prepared, PreparedPlate):
+                return prepared.present(step_path, diagnostics, include_mesh, ground_truth, self.model.num_queries)
         if direct_local_graph is None:
             direct_local_graph = self.direct_local_graph or (reused and prepared.local_graphs is not None)
         if direct_local_graph:
@@ -477,6 +528,8 @@ class InferenceEngine:
                 fast_face_preprocessing = self.fast_face_preprocessing and scope == 'solid'
             prepared = self.prepare_part(step_path, diagnostics, direct_local_graph=native_graph,
                                          fast_face_preprocessing=fast_face_preprocessing)
+            if "profile_refiner" in self.config and isinstance(prepared, PreparedPlate):
+                return prepared.present(step_path, diagnostics, include_mesh, ground_truth, self.model.num_queries)
             scope_start = time.perf_counter()
         sha, prep, aag = prepared.part_sha256, prepared.prep, prepared.aag
         if measured_rules is not None and (not unified or measured_rules.part_sha256 != sha):
@@ -485,6 +538,10 @@ class InferenceEngine:
         geometry_evidence = prepared.geometry_evidence
         model_start = time.perf_counter()
         p, g = prep.to_tensor_dict(self.device), None
+        if unified and "step_ownership" in self.config:
+            from src.instances.step_geometry import plane_data
+            if scope == "solid" or _is_fully_owned_single_solid(partition):
+                p["step_planes"] = plane_data(prep.parsed).to(self.device)
         if aag is not None:
             g = aag.to_tensor_dict(self.device)
             perm_t, inv_t = torch.as_tensor(perm, device=self.device), torch.as_tensor(inv, device=self.device)
@@ -518,6 +575,14 @@ class InferenceEngine:
             instances = connected_components_instances(probabilities, pairs, joins)
         elif not scoped_queries:
             instances = decode_predictions(outputs, self.model_variant, **self.thresholds)
+            if "candidate_review" in outputs:
+                from src.instances.candidate_review import observation_rows
+                solid_id, ids = next(iter(groups.items()))
+                instances = self._profile_scope(instances, outputs, ids, prep.parsed)
+                if "profile_status" in outputs:
+                    outputs["profile_scopes"] = [dict(solid_id=solid_id, status=outputs["profile_status"],
+                                                       face_count=len(ids))]
+                outputs["feature_candidates"] = observation_rows(prep.parsed, outputs, solid_id, ids, 0)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         after_model = time.perf_counter()
@@ -535,6 +600,8 @@ class InferenceEngine:
         assignment = {}
         for k, instance in enumerate(instances):
             instance.update(instance_id=k, color=color_for(k))
+            if "step_ownership" in instance:
+                instance["evidence"]["mask_source"] = "transformer_query_with_step_ownership"
             en = MFCADPP_25_CLASSES[instance["class_id"]]
             instance.update(class_en=en, class_cn=MFCADPP_CN_NAMES.get(en, en))
             for i in instance["face_ids"]:
@@ -653,6 +720,17 @@ class InferenceEngine:
             else:
                 result["evaluation_status"] = ("draft_annotation_not_scored" if gt["complete"]
                                                else "incomplete_annotation_not_scored")
+        if "feature_candidates" in outputs:
+            from src.instances.candidate_review import reconcile
+            reconcile(instances, outputs["feature_candidates"])
+            result["feature_candidates"] = outputs["feature_candidates"]
+        if "profile_refiner" in self.config:
+            result["profile_route"] = dict(branch="general", reason="solid_profiles",
+                scopes=outputs.get("profile_scopes", []), query_capacity=self.model.num_queries,
+                max_review_faces=self.config["profile_refiner"]["max_review_faces"],
+                instance_count=len(instances))
+            result["provenance"]["profile_route"] = result["profile_route"]
+            result["provenance"]["uncalibrated_scores"] = True
         result['semantic_graph'] = build_semantic_graph(result, rule_trace[2] if unified else None)
         scope_end = time.perf_counter()
         if unified:
@@ -757,6 +835,11 @@ def create_inference_engine(checkpoint=None, device=None, model_variant="auto", 
                             direct_local_graph=False, fast_face_preprocessing=False):
     if model_variant != 'hole' and checkpoint is None:
         raise ValueError('A checkpoint is required for the neural inference modes')
+    if model_variant == 'plate':
+        from src.instances.plate_engine import PlateInferenceEngine
+        if assembly_scope == 'whole' or direct_local_graph or fast_face_preprocessing:
+            raise ValueError("轴向板件模式使用独立的单实体几何图")
+        return PlateInferenceEngine(checkpoint, device)
     if model_variant == 'hole':
         _assembly_scope('whole' if assembly_scope is None else assembly_scope, model_variant)
         if direct_local_graph or fast_face_preprocessing:

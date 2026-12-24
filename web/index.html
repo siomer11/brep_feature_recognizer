@@ -50,6 +50,12 @@
     <button id="query-layer" type="button" aria-pressed="true">原始查询</button>
     <button id="geometry-layer" type="button" aria-pressed="false">孔几何候选</button>
   </div>
+  <select id="candidate-family" aria-label="筛选加工候选" hidden>
+    <option value="">全部候选</option><option value="hole">孔</option>
+    <option value="slot">槽</option><option value="pocket">型腔</option>
+    <option value="step">台阶</option><option value="chamfer">倒角</option><option value="round" hidden>圆角</option>
+  </select>
+  <button type="button" id="highlight-candidates" hidden title="重新高亮当前筛选范围内的全部候选">高亮本组</button>
   <span id="layer-note" role="status"></span>
 </section>
 <details id="view-tools" class="disclosure view-tools">

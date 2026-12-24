@@ -31,7 +31,7 @@ def hole_metrics(predictions, samples, per_part, trained_class_ids=(), subtype_t
                     cases.append({"part_id": part["part_id"], "instance": part[key][index]})
 
         pred_subtypes = [
-            decode_hole_subtype(output, item.get("query_id"), item["class_id"],
+            decode_hole_subtype({} if "candidate_revision" in item else output, item.get("query_id"), item["class_id"],
                                 trained_class_ids, subtype_threshold) for item in predicted
         ]
         part["hole_subtype_predictions"] = {

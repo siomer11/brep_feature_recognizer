@@ -49,6 +49,9 @@
 .recognition-layers > label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
 #layer-note { color: #405767; font-size: 12px; }
 #layer-note[data-conflict] { color: #895022; }
+#highlight-candidates { font-size: 12px; padding: 5px 9px; }
+.candidate-breakdown { display: flex; flex-wrap: wrap; gap: 7px 16px; }
+.candidate-breakdown span { display: inline-flex; align-items: center; gap: 5px; }
 .view-header .actions button { font-size: 12px; padding: 7px 10px; }
 .primary-action, #approve-provisional { color: white; background: var(--accent); border-color: var(--accent); }
 .primary-action:not(:disabled):hover { background: #08594f; }

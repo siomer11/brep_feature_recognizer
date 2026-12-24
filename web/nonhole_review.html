@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>非孔特征 · 实例复核</title>
+<style>
+* { box-sizing:border-box }
+body { margin:0; color:#163148; font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; background:#f2f5f7 }
+main { max-width:1420px; margin:auto; padding:24px 3vw }
+header, .bar { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+header { justify-content:space-between; margin-bottom:18px }
+h1,h2,p { margin:0 }
+h1 { font-size:23px }
+h2 { font-size:16px }
+small, #meta, #count, summary { color:#526a7c }
+button,select,input { font:inherit; border:1px solid #c7d4da; border-radius:6px; background:white;
+  color:inherit; min-width:0; padding:6px 10px }
+button,select,summary { cursor:pointer }
+a { color:#006e62 }
+button:hover,select:hover { border-color:#168372 }
+button:disabled { opacity:.45; cursor:default }
+button[aria-pressed=true] { border-color:#087568; color:white; background:#087568 }
+section,details { border:1px solid #d5e0e5; border-radius:10px; background:white; overflow:hidden }
+.bar { padding:14px 18px }
+#search { flex:1; min-width:170px }
+.review { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(320px,1fr); border-block:1px solid #e1e9ed }
+#viewer { position:relative; min-height:440px; background:#e9eff3 }
+canvas { display:block; position:absolute; inset:0 }
+aside { padding:18px; min-width:0; overflow-wrap:anywhere }
+aside select { width:100%; margin:14px 0 }
+.entry { border-left:3px solid #197970; padding:4px 12px; margin:12px 0 }
+.pred { border-color:#a85c23 }
+.entry button { padding:2px 6px; margin:4px 3px 1px 0; font-size:13px }
+.legend { display:flex; flex-wrap:wrap; gap:16px; font-size:13px }
+.legend span::before { content:""; display:inline-block; width:10px; height:10px;
+  background:var(--swatch); border-radius:2px; margin-right:6px }
+details { margin-top:16px; padding:14px 18px; overflow:auto }
+summary { font-weight:600 }
+table { border-collapse:collapse; width:100%; white-space:nowrap; text-align:right; font-variant-numeric:tabular-nums }
+th,td { padding:7px; border-bottom:1px solid #e5ebee }
+th:first-child, td:first-child { text-align:left }
+td button { padding:0; color:#006e62; border:0 }
+#hashes { font:11px/1.6 Consolas,monospace; color:#526a7c; margin-top:12px }
+#warn { padding:14px }
+#pick { margin-left:auto }
+@media(max-width:850px) { .review {grid-template-columns:1fr} #viewer {min-height:320px} }
+</style>
+<main>
+  <header>
+    <div><h1>非孔特征复核</h1><p id="meta"></p></div>
+    <strong id="metrics"></strong>
+  </header>
+  <section>
+    <div class="bar">
+      <select id="category" aria-label="特征类别"><option value="">全部非孔类别</option></select>
+      <select id="kind" aria-label="诊断类型"><option value="">全部诊断</option></select>
+      <input id="search" placeholder="搜索零件编号" aria-label="搜索零件编号">
+      <span id="count"></span>
+      <button id="prev">上一件</button><button id="next">下一件</button>
+    </div>
+    <div class="review">
+      <div id="viewer"><p hidden id="warn">无法启动 WebGL，可继续核对右侧面号与实例。</p></div>
+      <aside>
+        <h2 id="part"></h2>
+        <select id="event" aria-label="选择本件的诊断事件"></select>
+        <div id="observations"></div>
+        <p id="files"><a id="step" download>下载 STEP</a>　<a id="truth" download>下载工作台真值</a></p>
+        <div id="hashes"></div>
+      </aside>
+    </div>
+    <div class="bar">
+      <div class="legend">
+        <span style="--swatch:#168878">共同面</span><span style="--swatch:#366ddd">仅真值</span>
+        <span style="--swatch:#e37932">仅预测</span><span style="--swatch:#9f4ab3">选中面</span>
+      </div>
+      <span id="pick"></span>
+      <button id="isolate" aria-pressed="false">只看相关面</button>
+      <button id="reset">重置视角</button>
+    </div>
+  </section>
+  <details open>
+    <summary>逐类指标 · 点击类别查看错例</summary>
+    <table>
+      <thead><tr><th>类别</th><th>含类件数</th><th>真值</th><th>预测</th><th>F1@0.5</th><th>PQ</th>
+        <th>误检</th><th>漏检</th><th>错拆</th><th>错并</th><th>错分出</th><th>错分入</th><th>误占基面</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <small>错拆按真值实例、错并按预测实例计，含跨类交集。同一实例可触发多种诊断。误占基面按面计，公开集缺少按类复核的外表负例。</small>
+  </details>
+</main>
+<!-- THREE license -->
+<script>/* three.min.js */</script>
+<script>/* OrbitControls.js */</script>
+<script type="application/json" id="data"><!-- snapshot --></script>
+<script>
+const $ = id => document.getElementById(id);
+const {summary, cases, meshes, taxonomy, dataRoot} = JSON.parse($('data').textContent);
+const names = new Map(taxonomy.map(row => [row.class_id, row.cn]));
+const labels = summary.ownership_comparison
+  ? {fixed:'面集已纠正', regressed:'新增偏差', changed:'归属变化', remaining:'面集仍有偏差',
+     ...(summary.completion ? {classification:'仅类别不一致'} : {})}
+  : summary.step_comparison
+  ? {fixed:'已纠正', regressed:'新增错判', remaining:'仍有偏差', unmatched:'未通过 PQ 匹配', boundary:'特殊标注边界'}
+  : {confusion:'类别混淆', partial:'部分匹配', fn:'漏检', fp:'误检',
+                split:'错拆', merge:'错并', stock:'毛坯基面误占'};
+const pct = n => n == null ? '—' : (n * 100).toFixed(2) + '%';
+const totals = summary.instances;
+$('meta').textContent = 'MFInstSeg · 18k Query · ' + totals.num_parts + ' 件 · ' + cases.length + ' 件有诊断记录';
+$('metrics').textContent = '非孔 F1@0.5  ' + pct(totals.f1_50) + '　PQ  ' + pct(totals.pq);
+if (summary.step_comparison) {
+  document.querySelector('h1').textContent = document.title = '通阶梯轮廓与标注复核';
+  $('category').options[0].text = '两类通阶梯';
+  $('meta').textContent = 'MFInstSeg 验证集 · ' + totals.num_parts + ' 件 · ' + cases.length + ' 件复核样本';
+  $('metrics').textContent = '两类合计 F1@0.5　' + pct(summary.step_comparison.base) + ' → ' + pct(summary.step_comparison.candidate);
+  document.querySelector('summary').textContent = '候选模型逐类指标 · 点击类别查看样本';
+}
+if (summary.ownership_comparison) {
+  document.querySelector('h1').textContent = document.title = summary.completion ? '同类阶梯分离与缺面恢复' : '阶梯与倒角面集复核';
+  $('category').options[0].text = '阶梯与倒角';
+  $('meta').textContent = 'MFInstSeg 验证集 · ' + totals.num_parts + ' 件 · ' + cases.length + ' 件复核样本';
+  const scores = summary.ownership_comparison;
+  $('metrics').textContent = '五类阶梯精确面集 F1　' + pct(scores.base) + ' → ' + pct(scores.candidate);
+  document.querySelector('summary').textContent = '候选模型逐类指标 · 点击类别查看样本';
+}
+if(summary.candidate_comparison){
+  const c=summary.candidate_comparison;
+  document.querySelector('h1').textContent=document.title='加工候选复判';
+  $('meta').textContent='MFInstSeg · '+c.split+' · '+totals.num_parts+' 件 · 对比阶梯增强初判与候选复判';
+  $('metrics').textContent='18 类精确面集 F1　'+pct(c.before)+' → '+pct(totals.f1_exact);
+  if(c.profile){
+    document.querySelector('h1').textContent=document.title='轮廓与面关联复判';
+    $('meta').textContent='MFInstSeg · '+c.split+' · '+totals.num_parts+' 件 · 对比综合候选与轮廓复判';
+    $('metrics').textContent+='　错分 '+c.previous+' → '+c.final;
+  }
+  $('category').options[0].text='全部目标类别';
+  Object.assign(labels,{fixed:'精确匹配增加',regressed:'损失原有匹配',changed:'其他复判变化'});
+}
+for (const [key,label] of Object.entries(labels)) $('kind').add(new Option(label,key));
+for (const row of summary.per_class) {
+  $('category').add(new Option(row.name, row.class_id));
+  const tr = $('rows').insertRow();
+  const link = document.createElement('button');
+  link.textContent = row.name;
+  link.onclick = () => {
+    $('category').value = row.class_id;
+    $('kind').value = $('search').value = '';
+    filterCases();
+    window.scrollTo(0,0);
+  };
+  tr.insertCell().append(link);
+  for (const value of [row.truth_parts,row.num_truth,row.num_predicted,pct(row.f1_50),pct(row.pq),
+                       row.fp,row.fn,row.split,row.merge,row.confused_out,row.confused_in,row.stock_faces]) {
+    tr.insertCell().textContent = value;
+  }
+}
+
+let renderer, camera, controls, scene, model, selected = null, isolated = false;
+let filtered = [], position = 0, current, gtFaces = new Set(), predFaces = new Set();
+function render() {
+  if (renderer) renderer.render(scene,camera);
+}
+function fit() {
+  if (!renderer || !model.children.length) return;
+  const box = new THREE.Box3();
+  for (const face of model.children) if (face.visible) box.expandByObject(face);
+  if (box.isEmpty()) return;
+  const sphere = box.getBoundingSphere(new THREE.Sphere());
+  controls.target.copy(sphere.center);
+  const distance = sphere.radius * 3 / Math.min(1,camera.aspect);
+  camera.position.set(1,-1.25,1).setLength(distance).add(sphere.center);
+  camera.near = Math.max(distance / 10000, 0.0001);
+  camera.far = distance * 100;
+  camera.updateProjectionMatrix();
+  controls.update();
+  render();
+}
+function initViewer() {
+  const host = $('viewer');
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xe9eff3);
+  camera = new THREE.PerspectiveCamera(44,1,.01,10000);
+  camera.up.set(0,0,1);
+  renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));
+  host.append(renderer.domElement);
+  controls = new THREE.OrbitControls(camera,renderer.domElement);
+  controls.addEventListener('change',render);
+  model = new THREE.Group();
+  scene.add(model, new THREE.AmbientLight(0xffffff,.72));
+  const light = new THREE.DirectionalLight(0xffffff,.55);
+  light.position.set(1,-2,3);
+  scene.add(light);
+  const resize = () => {
+    const w = host.clientWidth, h = host.clientHeight;
+    camera.aspect = w/h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w,h);
+    render();
+  };
+  new ResizeObserver(resize).observe(host);
+  resize();
+  let start;
+  renderer.domElement.onpointerdown = e => { start = [e.clientX,e.clientY]; };
+  renderer.domElement.onclick = e => {
+    if (!start || Math.hypot(e.clientX-start[0], e.clientY-start[1]) > 5) return;
+    const rect = host.getBoundingClientRect();
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera({x:2*(e.clientX-rect.left)/rect.width-1,y:1-2*(e.clientY-rect.top)/rect.height},camera);
+    const hits = ray.intersectObjects(model.children.filter(m => m.visible), false);
+    const hit = hits.find(h => !h.object.material.transparent) || hits[0];
+    selectFace(hit ? hit.object.userData.id : null);
+  };
+}
+function geometry() {
+  if (!renderer) return;
+  for (const face of model.children) {
+    face.geometry.dispose();
+    face.material.dispose();
+  }
+  model.clear();
+  if (!current) return render();
+  for (const face of meshes[current.part_id]) {
+    const shape = new THREE.BufferGeometry();
+    shape.setAttribute('position',new THREE.Float32BufferAttribute(face.vertices.flat(),3));
+    shape.setIndex(face.triangles.flat());
+    shape.computeVertexNormals();
+    const item = new THREE.Mesh(shape,new THREE.MeshPhongMaterial({side:THREE.DoubleSide,shininess:12}));
+    item.userData.id = face.face_id;
+    model.add(item);
+  }
+}
+function paint() {
+  if (!renderer) return;
+  for (const face of model.children) {
+    const id = face.userData.id, gt = gtFaces.has(id), pred = predFaces.has(id);
+    const color = gt && pred ? 0x168878 : gt ? 0x366ddd : pred ? 0xe37932 : 0x93aabb;
+    const active = selected === id;
+    face.visible = !isolated || gt || pred || active;
+    face.material.color.setHex(active ? 0x9f4ab3 : color);
+    face.material.transparent = !gt && !pred && !active;
+    face.material.opacity = face.material.transparent ? .18 : active || selected === null ? 1 : .35;
+    face.material.depthWrite = !face.material.transparent;
+  }
+  render();
+}
+function selectFace(id) {
+  selected = id === selected ? null : id;
+  $('pick').textContent = selected === null ? '' : '规范面 ' + selected;
+  for (const btn of $('observations').querySelectorAll('button')) {
+    btn.setAttribute('aria-pressed',String(Number(btn.value) === selected));
+  }
+  paint();
+}
+function showEvent() {
+  const event = current.events[Number($('event').value)];
+  gtFaces.clear();
+  predFaces.clear();
+  const panel = $('observations');
+  panel.replaceChildren();
+  const groups = [['真值',current.ground_truth,event.gt_indices,gtFaces]];
+  if (event.previous) {
+    const toggle = document.createElement('button');
+    let original = false;
+    const changeLabels = summary.candidate_comparison ? ['切换到初判面集','切换到复判面集'] : ['切换到改进前面集','切换到改进后面集'];
+    toggle.textContent = changeLabels[0];
+    toggle.onclick = () => {
+      original = !original;
+      predFaces.clear();
+      const items = original ? event.previous : event.pred_indices.map(i => current.predictions[i]);
+      for (const item of items) for (const id of item.face_ids) predFaces.add(id);
+      toggle.textContent = changeLabels[Number(original)];
+      selectFace(null);
+      if (isolated) fit();
+    };
+    panel.append(toggle);
+    groups.push([summary.candidate_comparison?'初判':'改进前',event.previous,event.previous.map((_,i) => i),new Set()]);
+  }
+  groups.push(['预测',current.predictions,event.pred_indices,predFaces]);
+  for (const [title,items,indices,faces] of groups) {
+    if (event.previous && !indices.length && title !== '真值') {
+      const empty = document.createElement('p');
+      empty.textContent = title + ' · 未检出相关面';
+      panel.append(empty);
+    }
+    for (const index of indices) {
+      const item = items[index], entry = document.createElement('div');
+      entry.className = 'entry' + (title === '预测' ? ' pred' : '');
+      const line = document.createElement('b');
+      line.textContent = title + ' · ' + names.get(item.class_id) + ' · 实体 ' + item.solid_id;
+      if (item.score != null) line.textContent += ' · ' + pct(item.score);
+      entry.append(line,document.createElement('br'));
+      if(item.revision){
+        const actions={recover:'补回实例',merge:'合并或重分面',split:'拆分实例',redistribute:'重分面',reclassify:'更正类别'};
+        const r=item.revision;
+        const text=document.createElement('small');
+        const origin=r.origins?.includes('profile_links')?(r.independent?'几何与面关联网络':'面关联网络'):(r.independent?'独立候选':'网络面集复核');
+        text.textContent=origin+' · '+actions[r.action]+' · 复判分数 '+pct(r.confidence);
+        entry.append(text,document.createElement('br'));
+      }
+      if (item.step_ownership) {
+        const actions = {separate_chamfer:'分离倒角', recover_step_query:'恢复被抑制的阶梯',
+          split_same_class:'分离同类阶梯', restore_faces:'补回缺面', restore_step:'找回漏检实例',
+          join_coplanar:'合并共面片段', join_across_blend:'跨圆角连接'};
+        const info = document.createElement('p');
+        info.textContent = item.step_ownership.operations.map(k => actions[k]).join('、')
+          + ' · 归属得分 ' + pct(item.step_ownership.confidence);
+        const positions = item.step_ownership.restored_positions;
+        if (positions?.length) info.textContent += ' · 新增面 ' + positions.map(i => item.face_ids[i]).join('、');
+        entry.append(info);
+      }
+      const step = item.step_classification;
+      if (step) {
+        const info = document.createElement('p');
+        info.textContent = '原 Query 为' + names.get(step.base_class_id) + '（' + pct(step.base_class_score)
+          + '） · 轮廓网络条件概率　矩形 ' + pct(step.conditional['8']) + ' / 斜面 ' + pct(step.conditional['10']);
+        if (step.branch_disagreement) info.textContent += ' · 两个分类头意见不同';
+        entry.append(info);
+      }
+      for (const id of item.face_ids) {
+        faces.add(id);
+        const button = document.createElement('button');
+        button.textContent = '面 ' + id;
+        button.value = id;
+        button.onclick = () => selectFace(id);
+        entry.append(button);
+      }
+      panel.append(entry);
+    }
+  }
+  if (event.iou != null) panel.append((event.audit ? '配对实例 IoU ' : '面集 IoU ') + pct(event.iou));
+  if (event.audit) {
+    const r = event.audit, box = document.createElement('div');
+    box.className = 'entry';
+    const angle = e => e.acute_normal_angle_deg == null ? '曲面' : Number(e.acute_normal_angle_deg.toFixed(2)) + '°';
+    box.append('bottom 标注面 ' + (r.bottom_faces?.join('、') || '无') + ' · 内部法向夹角 '
+      + (r.internal.map(angle).join('、') || '无共享边'), document.createElement('br'),
+      '外部斜交平面面积占比最大值 ' + pct(r.oblique_area_max), document.createElement('br'),
+      '边界相邻面 · 点击查看法向夹角对应的邻面', document.createElement('br'));
+    for (const edge of r.outline) {
+      const b = document.createElement('button');
+      b.textContent = edge.face + ' → ' + edge.neighbor + '　' + angle(edge);
+      b.title = names.get(edge.neighbor_class) || '毛坯基面';
+      b.value = edge.neighbor;
+      b.onclick = () => selectFace(edge.neighbor);
+      box.append(b);
+    }
+    panel.append(box);
+  }
+  if (event.tied) panel.append(' · 存在并列匹配，请结合错拆或错并复核。');
+  if (event.stock_face_ids) {
+    predFaces = new Set(event.stock_face_ids);
+    panel.append('误占基面 ' + event.stock_face_ids.join('、'));
+  }
+  selectFace(null);
+  if (isolated) fit();
+}
+function showPart(index) {
+  position = index;
+  current = filtered[index]?.part;
+  $('prev').disabled = index <= 0;
+  $('next').disabled = index + 1 >= filtered.length;
+  $('count').textContent = filtered.length ? (index+1) + ' / ' + filtered.length + ' 件' : '0 件';
+  $('event').replaceChildren();
+  $('observations').replaceChildren();
+  $('pick').textContent = $('hashes').textContent = '';
+  $('event').hidden = $('files').hidden = !current;
+  $('part').textContent = current?.part_id || '无符合条件的错例';
+  geometry();
+  if (!current) return;
+  $('step').href = dataRoot + '/' + current.step_path.split('/').map(encodeURIComponent).join('/');
+  $('step').download = current.part_id + '.step';
+  const semantic = Array(current.num_faces).fill(24);
+  for (const item of current.ground_truth) {
+    for (const id of item.face_ids) semantic[id] = item.class_id;
+  }
+  const truth = {part_sha256:current.step_sha256, instances:current.ground_truth, semantic_labels:semantic};
+  $('truth').href = 'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(truth));
+  $('truth').download = current.part_id + '.truth.json';
+  for (const event of filtered[index].events) {
+    const text = event.kind === 'confusion'
+      ? names.get(current.ground_truth[event.gt_indices[0]].class_id) + ' → ' +
+        names.get(current.predictions[event.pred_indices[0]].class_id)
+      : event.class_ids.map(c => names.get(c)).join(' / ');
+    $('event').add(new Option(labels[event.kind] + ' · ' + text, current.events.indexOf(event)));
+  }
+  for (const [key,value] of [['STEP',current.step_sha256],['标签',current.label_sha256]]) {
+    const row = document.createElement('p');
+    row.textContent = key + ' SHA-256 · ' + value;
+    $('hashes').append(row);
+  }
+  showEvent();
+  fit();
+}
+function filterCases() {
+  const category = $('category').value, kind = $('kind').value, search = $('search').value.trim();
+  filtered = [];
+  for (const part of cases) {
+    if (!part.part_id.includes(search)) continue;
+    const events = part.events.filter(e => (!kind || e.kind === kind) &&
+      (!category || e.class_ids.includes(Number(category))));
+    if (events.length) filtered.push({part,events});
+  }
+  showPart(0);
+}
+$('prev').onclick = () => showPart(position-1);
+$('next').onclick = () => showPart(position+1);
+$('event').onchange = showEvent;
+$('category').onchange = $('kind').onchange = $('search').oninput = filterCases;
+$('isolate').onclick = () => {
+  isolated = !isolated;
+  $('isolate').setAttribute('aria-pressed',String(isolated));
+  selectFace(null);
+  fit();
+};
+$('reset').onclick = () => { selectFace(null); fit(); };
+try { initViewer(); } catch (error) {
+  renderer = null;
+  $('warn').hidden = false;
+  $('isolate').disabled = $('reset').disabled = true;
+}
+const anchor = new URLSearchParams(location.hash.slice(1));
+$('search').value = anchor.get('part') || '';
+if (Object.hasOwn(labels,anchor.get('kind'))) $('kind').value = anchor.get('kind');
+filterCases();
+</script>
+</html>

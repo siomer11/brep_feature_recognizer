@@ -36,7 +36,7 @@ QUERY_SPEC = {
         'limit': {'type': 'integer', 'minimum': 1, 'maximum': MAX_RESULTS},
     },
 }
-_SOURCE_LABEL = {'query': '识别实例', 'geometry': '几何候选', 'external': '外牙形'}
+_SOURCE_LABEL = {'query': '识别实例', 'geometry': '几何候选', 'external': '外牙形', 'candidate': '加工候选'}
 _DIMENSIONS = {'diameter_mm': '孔径', 'depth_mm': '轴向深度', 'counterbore_diameter_mm': '孔口大径',
                'counterbore_depth_mm': '孔口段深度', 'slot_length_mm': '槽长', 'major_diameter_mm': '外牙大径',
                'minor_diameter_mm': '外牙小径', 'pitch_mm': '螺距', 'axis_offset_mm': '轴线偏置'}
@@ -73,7 +73,7 @@ def validate_plan(plan):
     if 'hole_state' in plan and (plan['action'] != 'hole_summary' or plan['hole_state'] not in HOLE_STATES):
         raise ValueError('Unsupported hole summary state')
     if plan['action'] == 'hole_summary' and (
-            plan.keys() - {'action', 'source', 'solid_id', 'hole_state', 'limit'} or plan.get('source') == 'external'):
+            plan.keys() - {'action', 'source', 'solid_id', 'hole_state', 'limit'} or plan.get('source') in ('external','candidate')):
         raise ValueError('Hole summary accepts only hole sources and summary filters')
     if plan['action'] == 'face_info' and plan.keys() - {'action', 'face_ids', 'limit'}:
         raise ValueError('Face inspection accepts only face IDs and a result limit')
@@ -100,7 +100,7 @@ def validate_plan(plan):
     if 'category_id' in plan:
         source = plan.get('source', 'query')
         category_id = plan['category_id']
-        maximum = {'query': _GENERAL_CATEGORY_MAX, 'geometry': len(HOLE_CLASSES) - 1}.get(source, -1)
+        maximum = {'query': _GENERAL_CATEGORY_MAX, 'geometry': len(HOLE_CLASSES) - 1, 'candidate': 23}.get(source, -1)
         if type(category_id) is not int or not 0 <= category_id <= maximum:
             raise ValueError('Invalid category ID for the observation source')
     if 'is_through' in plan and type(plan['is_through']) is not bool:
@@ -541,7 +541,8 @@ def execute_query(graph, plan, *, selected_face_ids=(), reference_graph=None):
         return _similar(graph, rows, reference_graph, plan, limit)
 
     features = [_fact(row, graph, 'current', plan.get('relation')) for row in rows[:limit]]
-    counts = {source: sum(row['source'] == source for row in index.values()) for source in SOURCES}
+    counts = {source: sum(row['source'] == source for row in index.values()) for source in SOURCES
+              if source != 'candidate' or any(row['source']=='candidate' for row in index.values())}
     sources = {row['source'] for row in rows}
     source = plan.get('source') or (next(iter(sources)) if len(sources) == 1 else graph['active_source'])
     facts = dict(count=len(rows), counts_by_source=counts, source=source)
@@ -553,7 +554,7 @@ def execute_query(graph, plan, *, selected_face_ids=(), reference_graph=None):
         solid_count = len(graph['solids']) if graph.get('solid_partition_known', True) else None
         solid_text = f'{solid_count} 个已分区实体' if solid_count is not None else '实体未分区'
         answer = (f'模型含 {graph["face_count"]} 个面，{solid_text}。'
-                  + '，'.join(f'{_SOURCE_LABEL[source]} {counts[source]} 项' for source in SOURCES) + '。')
+                  + '，'.join(f'{_SOURCE_LABEL[source]} {counts[source]} 项' for source in counts) + '。')
         if (alignment := graph.get('hole_alignment')) and alignment['candidate_count']:
             facts['hole_alignment'] = alignment
             answer += (f'同实体内，{alignment["matched_count"]}/{alignment["candidate_count"]} 个几何孔候选'

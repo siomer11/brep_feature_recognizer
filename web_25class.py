@@ -24,11 +24,14 @@ MAX_UPLOAD_BYTES = 64 * 1024 * 1024
 MAX_CAD_CHAT_BYTES = 16 * 1024
 INDUSTRIAL_MANIFEST = PROJECT_ROOT / "outputs" / "industrial" / "manifest.json"
 ANNOTATION_ROOT = PROJECT_ROOT / "outputs" / "industrial" / "annotations"
-DEFAULT_UNIFIED_CHECKPOINT = Path("outputs/cad_4090_reports/weight_search_18000/best.pt")
-DEFAULT_UNIFIED_CHECKPOINT_SHA256 = "721ffceda0984d69249f99180df0ef6721de2875cfa1d09da8cf1248709b1910"
 DEFAULT_SEMANTIC_CHECKPOINT = Path("checkpoints/mfcadpp_full3000_best.pt")
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.checkpoints import DEFAULT_UNIFIED_CHECKPOINT, DEFAULT_UNIFIED_CHECKPOINT_SHA256
+from src.checkpoints import FEATURE_CANDIDATE_CHECKPOINT, FEATURE_CANDIDATE_SHA256
+from src.checkpoints import PLATE_CHECKPOINT, PLATE_SHA256
+from src.checkpoints import PROFILE_CANDIDATE_CHECKPOINT, PROFILE_CANDIDATE_SHA256
 
 
 def parse_upload(body: bytes, content_type: str) -> tuple[str, bytes, dict | None]:
@@ -134,6 +137,9 @@ def run_upload(engine: Any, lock: threading.Lock, filename: str, payload: bytes,
                         extra['measured_rules'] = rule_cache[sha]
                 result = engine.infer_part(step_path, diagnostics=True, include_mesh=True,
                                            ground_truth=ground_truth, **extra)
+                if "profile_route" in result or result.get("model_variant") == "plate":
+                    from src.semantics.candidate_view import prepare_workbench_result
+                    prepare_workbench_result(result)
                 if preprocessing_cache is not None:
                     result["server_preprocessing_cache_hit"] = cache_hit
                 if rule_cache is not None and preprocessing_cache is not None:
@@ -227,6 +233,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _local_queue_access(self):
         """Local path-backed endpoints are disabled for non-loopback deployments."""
+        if self.engine.model_variant == "plate":
+            self._send(404, {"error": "板件模式使用独立的 26 类词表，不启用通用标注队列"})
+            return False
         if self.engine.model_variant == "hole":
             self._send(404, {"error": "孔特征专用模式不启用人工标注队列"})
             return False
@@ -324,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
                 "model_variant": self.engine.model_variant,
                 "annotation_preview_default": self.annotation_preview_default,
                 "agent_workspace": self.agent_workspace is not None,
-                "taxonomy": self.engine.taxonomy if hole_mode else json.loads(
+                "taxonomy": self.engine.taxonomy if hole_mode or self.engine.model_variant == "plate" else json.loads(
                     (WEB_ROOT / "taxonomy.json").read_text(encoding="utf-8-sig")),
                 "methods": self.engine.methods if hole_mode else [],
             }
@@ -554,7 +563,12 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8081)
     parser.add_argument("--ckpt", type=Path, help="Use an explicit checkpoint file")
-    parser.add_argument("--model-variant", choices=("auto", "semantic", "boundary", "query", "hole", "unified"),
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--feature-candidates", action="store_true",
+                        help="启用锁定的综合候选实验模型，逐实体复判加工特征")
+    modes.add_argument("--profile-candidates", action="store_true",
+                       help="用轮廓与面关联网络逐实体复判，高密度轴向板件自动切换独立词表")
+    parser.add_argument("--model-variant", choices=("auto", "semantic", "boundary", "query", "hole", "unified", "plate"),
                         default="unified", help="Default: unified. Use hole for checkpoint-free geometry recognition")
     parser.add_argument("--assembly-scope", choices=("whole", "solid"),
                         help="Default: the checkpoint's training scope")
@@ -576,6 +590,10 @@ def main():
     parser.add_argument('--cad-chat-timeout', type=int, default=DEFAULT_TIMEOUT_SECONDS,
                         help='Seconds to wait for the local Ollama response')
     args = parser.parse_args()
+    if args.feature_candidates and (args.ckpt or args.model_variant != "unified" or args.assembly_scope == "whole"):
+        parser.error("--feature-candidates 只适用于逐实体统一识别，不能与自定义权重同时使用")
+    if args.profile_candidates and (args.ckpt or args.model_variant != "unified" or args.assembly_scope == "whole"):
+        parser.error("--profile-candidates 只适用于逐实体统一识别，不能与自定义权重同时使用")
     local_host = args.host in ('127.0.0.1', 'localhost')
     if args.agent_workspace_dir is not None and not local_host:
         parser.error('--agent-workspace-dir requires --host 127.0.0.1 or localhost')
@@ -590,8 +608,38 @@ def main():
     checkpoint = None
     checkpoint_profile = None
     if args.model_variant != 'hole':
-        if args.ckpt is not None:
+        if args.profile_candidates:
+            checkpoint = PROJECT_ROOT / PROFILE_CANDIDATE_CHECKPOINT
+            for path, digest in ((checkpoint, PROFILE_CANDIDATE_SHA256), (PROJECT_ROOT / PLATE_CHECKPOINT, PLATE_SHA256)):
+                try:
+                    with path.open("rb") as stream:
+                        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                            parser.error(f"轮廓复判模式权重 SHA256 不匹配 {path}")
+                except OSError as exc:
+                    parser.error(str(exc))
+            checkpoint_profile = "profile_candidates_experimental"
+            args.assembly_scope = "solid"
+        elif args.feature_candidates:
+            checkpoint = PROJECT_ROOT / FEATURE_CANDIDATE_CHECKPOINT
+            try:
+                with checkpoint.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != FEATURE_CANDIDATE_SHA256:
+                        parser.error("综合候选权重 SHA256 不匹配")
+            except OSError as exc:
+                parser.error(str(exc))
+            checkpoint_profile = "feature_candidates_experimental"
+            args.assembly_scope = "solid"
+        elif args.ckpt is not None:
             checkpoint = PROJECT_ROOT / args.ckpt
+        elif args.model_variant == 'plate':
+            checkpoint = PROJECT_ROOT / PLATE_CHECKPOINT
+            try:
+                with checkpoint.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != PLATE_SHA256:
+                        parser.error("轴向板件权重 SHA256 不匹配")
+            except OSError as exc:
+                parser.error(str(exc))
+            checkpoint_profile = "axial_plate_experimental"
         elif args.model_variant == 'unified':
             checkpoint = PROJECT_ROOT / DEFAULT_UNIFIED_CHECKPOINT
             fallback = "请用 --ckpt 指定统一识别权重，或用 --model-variant hole 启动免权重孔识别。"
