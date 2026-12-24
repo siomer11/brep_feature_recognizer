@@ -4,6 +4,40 @@
 
 ## Windows 桌面应用
 
+### v1.0 评估准备
+
+按[预登记协议](docs/v1评估协议.md)复核。当前默认 18k。独立公开 1,000 件已有[历史统计](docs/非孔候选复判与独立验收.md)，24k 同批结果、第三批和独立真实件仍待验收。表中 F1、PQ 单位为 %。
+
+| 模型 | 错分 | 完全漏检 | 18 类 F1@0.5 | 精确 F1 | PQ | 孔 F1@0.5 |
+|---|---:|---:|---:|---:|---:|---:|
+| 18k | 78 | 34 | 97.20 | 95.54 | 96.37 | 97.93 |
+| 24k | 待评 | — | — | — | — | — |
+| 阶梯增强 | 65 | 22 | 97.77 | 96.29 | 97.03 | 97.93 |
+| 综合候选 | 56 | 4 | 98.24 | 97.07 | 97.66 | 97.96 |
+
+在仓库根目录运行。工业原型清单依赖 industrial-single-100-v1 和 industrial-thinwall-prototypes-10-v1 两个目录，后者只需 TW-01、TW-03。已有锁定包时沿用原始字节。保管人另存打印的摘要，标注员仅接收 pilot.zip，试点后再发 extension.zip。
+
+```powershell
+python scripts/blind_v1.py outputs/blind
+python desktop.py --blind B01.step
+python scripts/blind_v1.py outputs/blind --compare A B --pilot --sha256 $rosterSha
+```
+
+A、B 是各自草稿和 time.csv 所在目录。40 件齐备后去掉 --pilot。冲突表供仲裁使用。正式工业清单沿用 splits.test 结构，40 行各含 part_id、step_path、step_sha256、label_path、label_sha256，路径相对清单的 path_base。正式标签需绑定 STEP、review_confirmed=true 并通过逐面完整性校验。
+
+先核齐本机 outputs、原冻结集、前两批清单和其他历史归档。保管人只执行一次封存命令，可重复提供 --history 目录。使用工作目录外另存的 SHA-256 核对各输入。四模型命令默认只跑第二批公开集，24k 路径与摘要取自既有独立复核预登记。每次用新输出目录。
+
+```powershell
+python scripts/freeze_candidate_holdout.py outputs/v1/third --third --history $archiveDir
+python scripts/evaluate_v1.py outputs/v1/baseline --public-sha $publicSha --model24 $model24 --sha24 $sha24
+```
+
+最终联合验收在第二条命令换新目录后追加 `--industrial $industrialManifest $industrialSha --third outputs/v1/third/manifest.json $thirdSha --accept-once`。第三批目录以独占方式创建 v1-started.json，跨输出目录阻止重复计分。保管人须管理副本与写权限。保留 registration.json、table.json、public_checks.json 以及分模型计时和错例。追加 --require-targets 可使公开目标未达时退出码为 1。
+
+用 `python scripts/infer_step_mfcadpp.py --input part.step` 走默认 18k，追加 `--studio candidates` 走综合候选。Windows 打包后，固定第二批覆盖五种动作的十个 ID，运行 `python scripts/verify_v1_parity.py BRepStudio.exe outputs/v1/parity.json @ids`，分别比较默认和综合候选的命令行输出、网页上传处理和独立版工作进程。
+
+### 桌面使用
+
 [VP-01 板件实验版](outputs/desktop/plate-20261224/BRepStudio/BRepStudio.exe) 可从「示例 → 轴向板件 · 六工位 VP-01」打开参考件。网页运行 `python web_25class.py --model-variant plate`。板件专用网络在本件 146 道操作上逐面与细类全部匹配。详见[九阶段交互对照](outputs/vp01_20261223/review.html)和[验证边界及复现方法](docs/VP-01板件识别与逐阶段复核.md)。
 
 [综合候选实验版及独立验收](docs/非孔候选复判与独立验收.md)已覆盖槽、型腔、台阶和倒角共 18 个子类。桌面选择「综合候选 · 实验」并按 F5，网页使用 `python web_25class.py --feature-candidates`。独立测试错分从 78 次降到 56 次，尚未达到减半目标。默认模型保持 18k。

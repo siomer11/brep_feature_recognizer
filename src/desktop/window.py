@@ -604,11 +604,11 @@ class Studio(W.QMainWindow):
 
     def start(self, args):
         self.verify = args == ["--verify"]
-        profiles = self.mode.findData("profiles")
-        if args[:1] == ["--baseline"]:
+        if args[:1] == ["--blind"]:
+            self.mode.setCurrentIndex(self.mode.findData("blind"))
             args = args[1:]
-        elif profiles >= 0 and self.mode.model().item(profiles).isEnabled():
-            self.mode.setCurrentIndex(profiles)
+        elif args[:1] == ["--baseline"]:
+            args = args[1:]
         if self.verify:
             self.test_folder = C.QTemporaryDir()
             self.settings = C.QSettings(self.test_folder.path() + "/ui.ini", C.QSettings.IniFormat)
@@ -619,7 +619,7 @@ class Studio(W.QMainWindow):
 
     def controls(self):
         idle = self.job is None
-        cpu_only = self.mode.currentData() in ("hole","plate")
+        cpu_only = self.mode.currentData() in ("hole","plate","blind")
         for widget in [self.open_btn, self.recent, self.samples, self.mode, self.diagnostics]:
             widget.setEnabled(idle)
         self.device.setEnabled(idle and not cpu_only)
@@ -631,7 +631,7 @@ class Studio(W.QMainWindow):
                       self.result["model_variant"]=="plate")
         self.gt_btn.setEnabled(idle and bool(self.result) and not cpu_only and not auto_plate)
         self.workspace_btn.setEnabled(True)
-        self.edit_btn.setEnabled(idle and bool(self.result) and self.result["model_variant"] == "unified")
+        self.edit_btn.setEnabled(idle and bool(self.result) and self.result["model_variant"] in ("unified", "blind"))
         for widget in [self.save_btn, self.shot_btn, self.query_btn, self.inspect_btn]:
             widget.setEnabled(idle and bool(self.result))
         for widget in [self.search, self.xray, self.isolate, self.cut]:
@@ -685,7 +685,7 @@ class Studio(W.QMainWindow):
 
     def rerun(self):
         if self.step:
-            self.run(self.step, None if self.mode.currentData() in ("hole","plate") else self.annotation)
+            self.run(self.step, None if self.mode.currentData() in ("hole","plate","blind") else self.annotation)
 
     def run(self, path, annotation=None):
         if self.job or self.preview:
