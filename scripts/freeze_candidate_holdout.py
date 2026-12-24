@@ -27,7 +27,7 @@ def historical(root, output, *, exhaustive=False):
             continue
         if exhaustive:
             ids.update(x.decode() for x in ID.findall(path.name.encode()))
-            if path.suffix.lower() not in (".json", ".jsonl", ".csv", ".txt", ".log", ".md"):
+            if path.suffix.lower() not in (".json", ".jsonl", ".csv", ".txt", ".log", ".md", ".html", ".htm"):
                 continue
         elif "tmp" in path.name or not any(k in path.name.lower() for k in (
                 "report", "manifest", "summary", "selection", "official", "provenance", "val_parts", "cases")):

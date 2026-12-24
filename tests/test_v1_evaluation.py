@@ -53,11 +53,12 @@ def test_agreement_keeps_instance_conflicts(tmp_path):
 def test_history_siblings_and_single_use(tmp_path):
     old = tmp_path / "tmp_old.csv"
     old.write_text("20221124_154714_4420," + "a" * 64)
+    (tmp_path / "review.html").write_text("<script>part='20221124_154714_4422'</script>")
     path = tmp_path / "third" / "manifest.json"
     path.parent.mkdir()
     path.write_text("20221124_154714_4421")
     ids, hashes, _ = historical(tmp_path, path.parent, exhaustive=True)
-    assert ids == {"20221124_154714_4420"} and hashes == {"a" * 64}
+    assert ids == {"20221124_154714_4420", "20221124_154714_4422"} and hashes == {"a" * 64}
     with pytest.raises(ValueError):
         verified(path, file_sha256(old))
     claim(path, {})
