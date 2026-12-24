@@ -28,7 +28,9 @@ def signature(result):
                         p.get("candidate_revision", {}).get("action")) for p in result["instances"])
     candidates = sorted((p["solid_id"], p["category_id"], sorted(p["face_ids"]), p["geometry_status"])
                         for p in result.get("feature_candidates", []))
-    return result["part_sha256"], faces, instances, candidates
+    holes = sorted((p["id"], p["solid_id"], p["category_id"], sorted(p["face_ids"]), p.get("geometry_status"))
+                   for p in result["semantic_graph"]["features"] if p["source"] == "geometry")
+    return result["part_sha256"], faces, instances, candidates, holes
 
 
 def compare(exe, mode, steps):
