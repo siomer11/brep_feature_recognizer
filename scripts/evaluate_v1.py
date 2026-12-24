@@ -16,6 +16,7 @@ import torch
 from scripts.evaluate_feature_candidates import audit, metrics, TARGETS
 from scripts.freeze_candidate_holdout import PREVIOUS
 from src.desktop.engine import checkpoint
+from src.holes.crosswalk import HOLE_PARENT_IDS
 from src.inference import create_inference_engine, normalize_ground_truth
 from src.instances.data import file_sha256, read_label_record, validate_face_order, validate_labels
 from src.instances.training import read_manifest, save_json
@@ -78,7 +79,8 @@ def score(engine, model, name, base, rows, folder):
     summary, cases, _ = metrics(parts, records)
     summary.setdefault("confused", 0)
     summary["p50_s"], summary["p95_s"] = np.percentile(list(seconds.values()), [50, 95]).tolist()
-    errors = [r for r in summary["confusion"] if r["truth"] != r["prediction"]]
+    errors = [r for r in summary["confusion"] if r["truth"] != r["prediction"]
+              and not {r["truth"], r["prediction"]} <= HOLE_PARENT_IDS]
     summary["top3"] = sorted(errors, key=lambda r: -r["count"])[:3]
     if model == "candidates":
         total = sum(coverage.values(), Counter())
